@@ -397,6 +397,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_systemctl_show(output: &str) -> ServiceStatus {
     let mut load_state = String::new();
     let mut active_state = String::new();
