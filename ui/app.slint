@@ -42,25 +42,31 @@ global Theme {
     out property <color> ok: #3dd68c;
     out property <color> warn: #f0b44c;
     out property <color> err: #f06464;
+    out property <color> err-bg: #3b1c20;
+    out property <color> err-hover: #4e2329;
+    out property <color> err-border: #78323b;
 }
 
 component ActionButton inherits Rectangle {
     in property <string> label;
     in property <bool> primary: false;
+    in property <bool> danger: false;
     in property <bool> enabled: true;
     callback clicked();
 
     height: 30px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: !enabled ? Theme.border : (primary ? Theme.accent : Theme.border);
+    border-color: !enabled
+        ? Theme.border
+        : (danger ? Theme.err-border : (primary ? Theme.accent : Theme.border));
     background: !enabled
         ? Theme.surface
         : (touch.pressed
-            ? (primary ? #4a78e8 : #2f374a)
+            ? (danger ? #5e2931 : (primary ? #4a78e8 : #2f374a))
             : (touch.has-hover
-                ? (primary ? Theme.accent-hover : Theme.hover)
-                : (primary ? Theme.accent : Theme.surface-alt)));
+                ? (danger ? Theme.err-hover : (primary ? Theme.accent-hover : Theme.hover))
+                : (danger ? Theme.err-bg : (primary ? Theme.accent : Theme.surface-alt))));
 
     HorizontalLayout {
         padding-left: 11px;
@@ -68,7 +74,9 @@ component ActionButton inherits Rectangle {
         alignment: center;
         Text {
             text: root.label;
-            color: !root.enabled ? Theme.text-muted : (root.primary ? #ffffff : Theme.text);
+            color: !root.enabled
+                ? Theme.text-muted
+                : (root.danger ? #ff9c9c : (root.primary ? #ffffff : Theme.text));
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
@@ -102,6 +110,36 @@ component TabButton inherits Rectangle {
             color: root.active ? Theme.text : Theme.text-secondary;
             font-size: 13px;
             font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component ChoiceChip inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    background: selected ? #1a2d52 : (touch.has-hover ? Theme.hover : Theme.surface-alt);
+    border-width: 1px;
+    border-color: selected ? Theme.accent : Theme.border;
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.selected ? #dbe7ff : Theme.text-secondary;
+            font-size: 12px;
+            font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
         }
     }
@@ -373,10 +411,10 @@ component DeviceCard inherits Rectangle {
 
 export component AppWindow inherits Window {
     title: "Syncthing GUI";
-    min-width: 680px;
-    min-height: 460px;
-    preferred-width: 820px;
-    preferred-height: 580px;
+    min-width: 700px;
+    min-height: 480px;
+    preferred-width: 840px;
+    preferred-height: 600px;
     background: Theme.bg;
 
     in property <bool> connected: false;
@@ -392,11 +430,25 @@ export component AppWindow inherits Window {
     in property <[DeviceItem]> devices: [];
     in property <int> connected-devices-count: 0;
 
+    // systemd --user service state
+    in property <bool> service-available: false;
+    in property <bool> service-active: false;
+    in property <bool> service-enabled: false;
+    in property <bool> service-busy: false;
+    in property <string> service-status-text: "Indisponível";
+
     in-out property <int> active-tab: 0;
     in-out property <string> settings-url: "http://127.0.0.1:8384";
     in-out property <string> settings-api-key: "";
     in-out property <string> settings-poll-secs: "2";
     in-out property <bool> settings-ignore-tls: true;
+    // 0 = Perguntar, 1 = Só fechar GUI, 2 = Fechar e desligar Syncthing
+    in-out property <int> settings-close-behavior: 0;
+
+    // Close confirmation modal state
+    in-out property <bool> show-close-dialog: false;
+    in-out property <bool> closing-in-progress: false;
+    in-out property <bool> remember-close-choice: false;
 
     callback refresh-clicked();
     callback rescan-all-clicked();
@@ -407,6 +459,16 @@ export component AppWindow inherits Window {
     callback toggle-device-pause-clicked(string, bool);
     callback auto-detect-clicked();
     callback save-settings-clicked();
+
+    callback service-start-clicked();
+    callback service-stop-clicked();
+    callback service-restart-clicked();
+    callback service-autostart-toggled(bool);
+    callback close-behavior-selected(int);
+
+    callback close-gui-only-clicked();
+    callback close-and-stop-clicked();
+    callback close-cancel-clicked();
 
     VerticalLayout {
         padding: 16px;
@@ -505,7 +567,7 @@ export component AppWindow inherits Window {
             }
 
             TabButton {
-                label: "Conexão";
+                label: "Serviço e Conexão";
                 active: root.active-tab == 2;
                 clicked => { root.active-tab = 2; }
             }
@@ -520,7 +582,7 @@ export component AppWindow inherits Window {
 
             HorizontalLayout {
                 padding: 10px;
-                spacing: 10px;
+                spacing: 8px;
                 alignment: space-between;
 
                 Text {
@@ -530,6 +592,13 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
+                }
+
+                if !root.connected && root.service-available && !root.service-active : ActionButton {
+                    label: root.service-busy ? "Iniciando..." : "Iniciar Syncthing";
+                    primary: true;
+                    enabled: !root.service-busy;
+                    clicked => { root.service-start-clicked(); }
                 }
 
                 if root.active-tab != 2 : ActionButton {
@@ -557,7 +626,7 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Main Content
+        // Main Content: Pastas
         if root.active-tab == 0 : ScrollView {
             vertical-stretch: 1;
 
@@ -567,7 +636,7 @@ export component AppWindow inherits Window {
                 padding-right: 6px;
 
                 if root.folders.length == 0 : Rectangle {
-                    height: 120px;
+                    height: 150px;
                     border-radius: 10px;
                     background: Theme.surface;
                     border-width: 1px;
@@ -575,20 +644,36 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         alignment: center;
-                        spacing: 6px;
+                        spacing: 8px;
+
                         Text {
                             text: root.connected
                                 ? "Nenhuma pasta configurada no Syncthing."
-                                : "Aguardando conexão com o Syncthing...";
+                                : "Syncthing está offline.";
                             color: Theme.text-secondary;
                             font-size: 13px;
                             horizontal-alignment: center;
                         }
+
                         Text {
-                            text: "Verifique se o serviço syncthing está ativo ou ajuste a aba Conexão.";
+                            text: root.service-available && !root.service-active
+                                ? "Você pode iniciar o serviço de usuário diretamente pelo systemd."
+                                : "Verifique se o serviço syncthing está ativo ou ajuste a aba Serviço e Conexão.";
                             color: Theme.text-muted;
                             font-size: 11px;
                             horizontal-alignment: center;
+                        }
+
+                        if !root.connected && root.service-available && !root.service-active : HorizontalLayout {
+                            alignment: center;
+                            padding-top: 4px;
+
+                            ActionButton {
+                                label: root.service-busy ? "Iniciando..." : "Iniciar Syncthing (systemd)";
+                                primary: true;
+                                enabled: !root.service-busy;
+                                clicked => { root.service-start-clicked(); }
+                            }
                         }
                     }
                 }
@@ -602,6 +687,7 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Main Content: Dispositivos
         if root.active-tab == 1 : ScrollView {
             vertical-stretch: 1;
 
@@ -637,6 +723,7 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Main Content: Serviço e Conexão
         if root.active-tab == 2 : ScrollView {
             vertical-stretch: 1;
 
@@ -645,6 +732,150 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 padding-right: 6px;
 
+                // Card 1: systemd --user
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                spacing: 2px;
+                                Text {
+                                    text: "Serviço do Usuário (systemd --user)";
+                                    color: Theme.text;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: "Unit: syncthing.service";
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                }
+                            }
+
+                            StatusBadge {
+                                y: (parent.height - self.height) / 2;
+                                label: root.service-status-text;
+                                tone: !root.service-available ? 2 : (root.service-active ? 0 : 3);
+                            }
+                        }
+
+                        if root.service-available : VerticalLayout {
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                ActionButton {
+                                    label: root.service-busy ? "Aguarde..." : "Iniciar";
+                                    primary: true;
+                                    enabled: !root.service-active && !root.service-busy;
+                                    clicked => { root.service-start-clicked(); }
+                                }
+
+                                ActionButton {
+                                    label: "Reiniciar";
+                                    enabled: root.service-active && !root.service-busy;
+                                    clicked => { root.service-restart-clicked(); }
+                                }
+
+                                ActionButton {
+                                    label: "Parar";
+                                    danger: true;
+                                    enabled: root.service-active && !root.service-busy;
+                                    clicked => { root.service-stop-clicked(); }
+                                }
+                            }
+
+                            CheckBox {
+                                text: "Iniciar Syncthing automaticamente com o usuário (systemctl --user enable)";
+                                checked: root.service-enabled;
+                                enabled: !root.service-busy;
+                                toggled => {
+                                    root.service-autostart-toggled(self.checked);
+                                }
+                            }
+                        }
+
+                        if !root.service-available : Text {
+                            text: "Unidade syncthing.service não encontrada no systemd --user deste sistema.";
+                            color: Theme.text-muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Card 2: Comportamento ao fechar
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Ao fechar a janela";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: "Define o que fazer quando o Syncthing estiver rodando ao fechar o aplicativo.";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ChoiceChip {
+                                label: "Perguntar sempre";
+                                selected: root.settings-close-behavior == 0;
+                                clicked => {
+                                    root.settings-close-behavior = 0;
+                                    root.close-behavior-selected(0);
+                                }
+                            }
+
+                            ChoiceChip {
+                                label: "Só fechar a GUI";
+                                selected: root.settings-close-behavior == 1;
+                                clicked => {
+                                    root.settings-close-behavior = 1;
+                                    root.close-behavior-selected(1);
+                                }
+                            }
+
+                            ChoiceChip {
+                                label: "Fechar e desligar Syncthing";
+                                selected: root.settings-close-behavior == 2;
+                                clicked => {
+                                    root.settings-close-behavior = 2;
+                                    root.close-behavior-selected(2);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Card 3: Conexão com API
                 Rectangle {
                     border-radius: 10px;
                     background: Theme.surface;
@@ -755,6 +986,94 @@ export component AppWindow inherits Window {
                 color: Theme.text-muted;
                 font-size: 11px;
                 vertical-alignment: center;
+            }
+        }
+    }
+
+    // Close Confirmation Modal Overlay
+    if root.show-close-dialog : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => {
+                if !root.closing-in-progress {
+                    root.close-cancel-clicked();
+                }
+            }
+        }
+
+        Rectangle {
+            width: Math.min(460px, parent.width - 32px);
+            height: modal-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            // Block backdrop click inside the modal card
+            TouchArea {}
+
+            modal-layout := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    text: root.closing-in-progress
+                        ? "Desligando o Syncthing..."
+                        : "Fechar Syncthing GUI";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+
+                Text {
+                    text: root.closing-in-progress
+                        ? (root.service-available && root.service-active
+                            ? "Parando syncthing.service via systemd --user e encerrando o aplicativo..."
+                            : "Enviando comando de desligamento ao Syncthing...")
+                        : "O Syncthing está rodando em segundo plano. Você deseja só fechar a janela ou desligar o serviço também?";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+
+                if !root.closing-in-progress : CheckBox {
+                    text: "Lembrar minha escolha (pode mudar depois em Serviço e Conexão)";
+                    checked <=> root.remember-close-choice;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    ActionButton {
+                        label: "Cancelar";
+                        enabled: !root.closing-in-progress;
+                        clicked => { root.close-cancel-clicked(); }
+                    }
+
+                    ActionButton {
+                        label: "Só fechar a GUI";
+                        primary: true;
+                        enabled: !root.closing-in-progress;
+                        clicked => { root.close-gui-only-clicked(); }
+                    }
+
+                    ActionButton {
+                        label: root.service-available && root.service-active
+                            ? "Fechar e desligar systemd"
+                            : "Fechar e desligar Syncthing";
+                        danger: true;
+                        enabled: !root.closing-in-progress;
+                        clicked => { root.close-and-stop-clicked(); }
+                    }
+                }
             }
         }
     }

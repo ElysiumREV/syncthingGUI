@@ -2,11 +2,14 @@
 
 mod config;
 mod format;
+mod service;
 mod syncthing;
 mod worker;
 
-use config::{expand_tilde, load_settings, normalize_base_url, AppSettings};
-use slint::ComponentHandle;
+use config::{expand_tilde, load_settings, normalize_base_url, AppSettings, CloseBehavior};
+use slint::{CloseRequestResponse, ComponentHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use worker::{spawn_worker, WorkerCommand};
 
 slint::include_modules!();
@@ -19,8 +22,58 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_settings_api_key(initial_settings.api_key.clone().into());
     ui.set_settings_poll_secs(initial_settings.poll_interval_secs.to_string().into());
     ui.set_settings_ignore_tls(initial_settings.ignore_tls_errors);
+    ui.set_settings_close_behavior(initial_settings.close_behavior.to_index());
 
-    let (tx, worker_handle) = spawn_worker(ui.as_weak(), initial_settings, initial_notice);
+    let allow_close = Arc::new(AtomicBool::new(false));
+    let (tx, worker_handle) = spawn_worker(
+        ui.as_weak(),
+        initial_settings,
+        initial_notice,
+        Arc::clone(&allow_close),
+    );
+
+    // Intercept window close (X button / Hyprland killactive / Alt+F4)
+    {
+        let ui_weak = ui.as_weak();
+        let allow_close = Arc::clone(&allow_close);
+        let tx = tx.clone();
+        ui.window().on_close_requested(move || {
+            if allow_close.load(Ordering::SeqCst) {
+                return CloseRequestResponse::HideWindow;
+            }
+            let Some(ui) = ui_weak.upgrade() else {
+                return CloseRequestResponse::HideWindow;
+            };
+
+            let syncthing_running = ui.get_connected() || ui.get_service_active();
+            if !syncthing_running {
+                allow_close.store(true, Ordering::SeqCst);
+                return CloseRequestResponse::HideWindow;
+            }
+
+            if ui.get_closing_in_progress() {
+                return CloseRequestResponse::KeepWindowShown;
+            }
+
+            match CloseBehavior::from_index(ui.get_settings_close_behavior()) {
+                CloseBehavior::CloseGuiOnly => {
+                    allow_close.store(true, Ordering::SeqCst);
+                    CloseRequestResponse::HideWindow
+                }
+                CloseBehavior::StopAndClose => {
+                    ui.set_show_close_dialog(true);
+                    ui.set_closing_in_progress(true);
+                    let _ = tx.send(WorkerCommand::StopSyncthingAndExit);
+                    CloseRequestResponse::KeepWindowShown
+                }
+                CloseBehavior::Ask => {
+                    ui.set_remember_close_choice(false);
+                    ui.set_show_close_dialog(true);
+                    CloseRequestResponse::KeepWindowShown
+                }
+            }
+        });
+    }
 
     {
         let tx = tx.clone();
@@ -113,8 +166,91 @@ fn main() -> Result<(), slint::PlatformError> {
                     api_key: ui.get_settings_api_key().trim().to_string(),
                     poll_interval_secs: poll_secs,
                     ignore_tls_errors: ui.get_settings_ignore_tls(),
+                    close_behavior: CloseBehavior::from_index(ui.get_settings_close_behavior()),
                 };
                 let _ = tx.send(WorkerCommand::UpdateSettings(new_settings));
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_service_start_clicked(move || {
+            let _ = tx.send(WorkerCommand::StartService);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_service_stop_clicked(move || {
+            let _ = tx.send(WorkerCommand::StopService);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_service_restart_clicked(move || {
+            let _ = tx.send(WorkerCommand::RestartService);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_service_autostart_toggled(move |enabled| {
+            let _ = tx.send(WorkerCommand::SetAutostart(enabled));
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_close_behavior_selected(move |idx| {
+            let _ = tx.send(WorkerCommand::SaveCloseBehavior(CloseBehavior::from_index(
+                idx,
+            )));
+        });
+    }
+
+    // Close dialog actions
+    {
+        let ui_weak = ui.as_weak();
+        let allow_close = Arc::clone(&allow_close);
+        let tx = tx.clone();
+        ui.on_close_gui_only_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_remember_close_choice() {
+                    let _ = tx.send(WorkerCommand::SaveCloseBehavior(
+                        CloseBehavior::CloseGuiOnly,
+                    ));
+                }
+                allow_close.store(true, Ordering::SeqCst);
+                let _ = ui.hide();
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let tx = tx.clone();
+        ui.on_close_and_stop_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_remember_close_choice() {
+                    let _ = tx.send(WorkerCommand::SaveCloseBehavior(
+                        CloseBehavior::StopAndClose,
+                    ));
+                }
+                ui.set_closing_in_progress(true);
+                let _ = tx.send(WorkerCommand::StopSyncthingAndExit);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_close_cancel_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if !ui.get_closing_in_progress() {
+                    ui.set_show_close_dialog(false);
+                }
             }
         });
     }

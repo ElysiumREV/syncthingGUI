@@ -3,12 +3,41 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseBehavior {
+    #[default]
+    Ask,
+    CloseGuiOnly,
+    StopAndClose,
+}
+
+impl CloseBehavior {
+    pub fn to_index(self) -> i32 {
+        match self {
+            CloseBehavior::Ask => 0,
+            CloseBehavior::CloseGuiOnly => 1,
+            CloseBehavior::StopAndClose => 2,
+        }
+    }
+
+    pub fn from_index(idx: i32) -> Self {
+        match idx {
+            1 => CloseBehavior::CloseGuiOnly,
+            2 => CloseBehavior::StopAndClose,
+            _ => CloseBehavior::Ask,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub base_url: String,
     pub api_key: String,
     pub poll_interval_secs: u64,
     pub ignore_tls_errors: bool,
+    #[serde(default)]
+    pub close_behavior: CloseBehavior,
 }
 
 impl Default for AppSettings {
@@ -18,6 +47,7 @@ impl Default for AppSettings {
             api_key: String::new(),
             poll_interval_secs: 2,
             ignore_tls_errors: true,
+            close_behavior: CloseBehavior::Ask,
         }
     }
 }
@@ -56,6 +86,7 @@ pub fn load_settings() -> (AppSettings, Option<String>) {
                 api_key: discovered.api_key,
                 poll_interval_secs: 2,
                 ignore_tls_errors: true,
+                close_behavior: CloseBehavior::Ask,
             },
             Some(info),
         );

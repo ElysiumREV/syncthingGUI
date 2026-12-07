@@ -1,12 +1,15 @@
 use crate::config::{
-    discover_syncthing_config, normalize_base_url, save_settings, AppSettings,
+    discover_syncthing_config, normalize_base_url, save_settings, AppSettings, CloseBehavior,
 };
 use crate::format::{format_bytes, format_rate, format_uptime, short_device_id};
+use crate::service::{self, ServiceStatus};
 use crate::syncthing::{RateSample, SyncthingClient, SyncthingSnapshot};
 use crate::{AppWindow, DeviceItem, FolderItem};
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -19,6 +22,12 @@ pub enum WorkerCommand {
     ToggleDevicePause { id: String, paused: bool },
     UpdateSettings(AppSettings),
     AutoDetectConfig,
+    StartService,
+    StopService,
+    RestartService,
+    SetAutostart(bool),
+    SaveCloseBehavior(CloseBehavior),
+    StopSyncthingAndExit,
     Shutdown,
 }
 
@@ -26,11 +35,12 @@ pub fn spawn_worker(
     ui_weak: Weak<AppWindow>,
     initial_settings: AppSettings,
     initial_notice: Option<String>,
+    allow_close: Arc<AtomicBool>,
 ) -> (Sender<WorkerCommand>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
     let handle = thread::spawn(move || {
-        worker_loop(ui_weak, rx, initial_settings, initial_notice);
+        worker_loop(ui_weak, rx, initial_settings, initial_notice, allow_close);
     });
 
     (tx, handle)
@@ -41,6 +51,7 @@ fn worker_loop(
     rx: Receiver<WorkerCommand>,
     mut settings: AppSettings,
     initial_notice: Option<String>,
+    allow_close: Arc<AtomicBool>,
 ) {
     let mut client = SyncthingClient::new(&settings);
     let mut prev_sample: Option<RateSample> = None;
@@ -69,7 +80,10 @@ fn worker_loop(
                 },
                 WorkerCommand::RescanAll => match client.rescan_all() {
                     Ok(()) => {
-                        push_notice(&ui_weak, "Escaneamento de todas as pastas iniciado.".to_string());
+                        push_notice(
+                            &ui_weak,
+                            "Escaneamento de todas as pastas iniciado.".to_string(),
+                        );
                         poll_once(&ui_weak, &client, &mut prev_sample);
                     }
                     Err(err) => push_error(&ui_weak, err),
@@ -138,6 +152,98 @@ fn worker_loop(
                         );
                     }
                 }
+                WorkerCommand::StartService => {
+                    set_service_busy(&ui_weak, true);
+                    match service::start_service() {
+                        Ok(()) => {
+                            push_notice(
+                                &ui_weak,
+                                "Serviço syncthing iniciado via systemd. Conectando...".to_string(),
+                            );
+                            push_service_status(&ui_weak, service::query_status());
+                            thread::sleep(Duration::from_millis(800));
+                            poll_once(&ui_weak, &client, &mut prev_sample);
+                        }
+                        Err(err) => {
+                            push_error(&ui_weak, err);
+                            push_service_status(&ui_weak, service::query_status());
+                        }
+                    }
+                    set_service_busy(&ui_weak, false);
+                }
+                WorkerCommand::StopService => {
+                    set_service_busy(&ui_weak, true);
+                    match service::stop_service() {
+                        Ok(()) => {
+                            prev_sample = None;
+                            push_notice(
+                                &ui_weak,
+                                "Serviço syncthing parado via systemd.".to_string(),
+                            );
+                            poll_once(&ui_weak, &client, &mut prev_sample);
+                        }
+                        Err(err) => {
+                            push_error(&ui_weak, err);
+                            push_service_status(&ui_weak, service::query_status());
+                        }
+                    }
+                    set_service_busy(&ui_weak, false);
+                }
+                WorkerCommand::RestartService => {
+                    set_service_busy(&ui_weak, true);
+                    match service::restart_service() {
+                        Ok(()) => {
+                            prev_sample = None;
+                            push_notice(
+                                &ui_weak,
+                                "Serviço syncthing reiniciado via systemd.".to_string(),
+                            );
+                            push_service_status(&ui_weak, service::query_status());
+                            thread::sleep(Duration::from_millis(800));
+                            poll_once(&ui_weak, &client, &mut prev_sample);
+                        }
+                        Err(err) => {
+                            push_error(&ui_weak, err);
+                            push_service_status(&ui_weak, service::query_status());
+                        }
+                    }
+                    set_service_busy(&ui_weak, false);
+                }
+                WorkerCommand::SetAutostart(enabled) => {
+                    set_service_busy(&ui_weak, true);
+                    match service::set_autostart(enabled) {
+                        Ok(()) => {
+                            let msg = if enabled {
+                                "Syncthing habilitado para iniciar com o usuário (systemd)."
+                            } else {
+                                "Inicialização automática com o usuário desabilitada (systemd)."
+                            };
+                            push_notice(&ui_weak, msg.to_string());
+                        }
+                        Err(err) => push_error(&ui_weak, err),
+                    }
+                    push_service_status(&ui_weak, service::query_status());
+                    set_service_busy(&ui_weak, false);
+                }
+                WorkerCommand::SaveCloseBehavior(behavior) => {
+                    settings.close_behavior = behavior;
+                    let _ = save_settings(&settings);
+                    sync_settings_to_ui(&ui_weak, &settings);
+                }
+                WorkerCommand::StopSyncthingAndExit => {
+                    let svc = service::query_status();
+                    if svc.available && svc.active {
+                        let _ = service::stop_service();
+                    } else {
+                        let _ = client.shutdown();
+                    }
+
+                    allow_close.store(true, Ordering::SeqCst);
+                    let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                        let _ = ui.hide();
+                    });
+                    break;
+                }
             },
             Err(RecvTimeoutError::Timeout) => {
                 poll_once(&ui_weak, &client, &mut prev_sample);
@@ -152,6 +258,9 @@ fn poll_once(
     client: &SyncthingClient,
     prev_sample: &mut Option<RateSample>,
 ) {
+    let svc_status = service::query_status();
+    push_service_status(ui_weak, svc_status);
+
     match client.fetch_snapshot(prev_sample.as_ref()) {
         Ok((snapshot, sample)) => {
             *prev_sample = Some(sample);
@@ -167,6 +276,26 @@ fn poll_once(
             });
         }
     }
+}
+
+fn push_service_status(ui_weak: &Weak<AppWindow>, status: ServiceStatus) {
+    let available = status.available;
+    let active = status.active;
+    let enabled = status.enabled;
+    let label = status.state_label().to_string();
+
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_service_available(available);
+        ui.set_service_active(active);
+        ui.set_service_enabled(enabled);
+        ui.set_service_status_text(label.into());
+    });
+}
+
+fn set_service_busy(ui_weak: &Weak<AppWindow>, busy: bool) {
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_service_busy(busy);
+    });
 }
 
 fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
@@ -304,12 +433,14 @@ fn sync_settings_to_ui(ui_weak: &Weak<AppWindow>, settings: &AppSettings) {
     let api_key = settings.api_key.clone();
     let poll = settings.poll_interval_secs.to_string();
     let ignore_tls = settings.ignore_tls_errors;
+    let close_behavior_idx = settings.close_behavior.to_index();
 
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         ui.set_settings_url(url.into());
         ui.set_settings_api_key(api_key.into());
         ui.set_settings_poll_secs(poll.into());
         ui.set_settings_ignore_tls(ignore_tls);
+        ui.set_settings_close_behavior(close_behavior_idx);
     });
 }
 

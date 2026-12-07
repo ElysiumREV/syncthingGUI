@@ -287,6 +287,10 @@ impl SyncthingClient {
         let path = format!("/rest/config/devices/{}", url_encode(device_id));
         self.patch_json(&path, &PausePatch { paused })
     }
+
+    pub fn shutdown(&self) -> Result<(), String> {
+        self.post_empty("/rest/system/shutdown")
+    }
 }
 
 fn format_ureq_error(err: ureq::Error, base_url: &str) -> String {
