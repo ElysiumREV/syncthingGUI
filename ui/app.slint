@@ -582,8 +582,7 @@ export component AppWindow inherits Window {
 
             HorizontalLayout {
                 padding: 10px;
-                spacing: 8px;
-                alignment: space-between;
+                spacing: 12px;
 
                 Text {
                     text: root.banner-error;
@@ -594,16 +593,24 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                 }
 
-                if !root.connected && root.service-available && !root.service-active : ActionButton {
-                    label: root.service-busy ? "Iniciando..." : "Iniciar Syncthing";
-                    primary: true;
-                    enabled: !root.service-busy;
-                    clicked => { root.service-start-clicked(); }
-                }
+                VerticalLayout {
+                    alignment: center;
 
-                if root.active-tab != 2 : ActionButton {
-                    label: "Configurar";
-                    clicked => { root.active-tab = 2; }
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        if !root.connected && root.service-available && !root.service-active : ActionButton {
+                            label: root.service-busy ? "Iniciando..." : "Iniciar Syncthing";
+                            primary: true;
+                            enabled: !root.service-busy;
+                            clicked => { root.service-start-clicked(); }
+                        }
+
+                        if root.active-tab != 2 : ActionButton {
+                            label: "Configurar";
+                            clicked => { root.active-tab = 2; }
+                        }
+                    }
                 }
             }
         }
@@ -643,6 +650,7 @@ export component AppWindow inherits Window {
                     border-color: Theme.border;
 
                     VerticalLayout {
+                        padding: 16px;
                         alignment: center;
                         spacing: 8px;
 
@@ -661,6 +669,7 @@ export component AppWindow inherits Window {
                                 : "Verifique se o serviço syncthing está ativo ou ajuste a aba Serviço e Conexão.";
                             color: Theme.text-muted;
                             font-size: 11px;
+                            wrap: word-wrap;
                             horizontal-alignment: center;
                         }
 
