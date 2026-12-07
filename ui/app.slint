@@ -28,6 +28,28 @@ export struct DeviceItem {
     traffic-text: string,
 }
 
+export struct PendingDeviceItem {
+    id: string,
+    short-id: string,
+    name: string,
+    address: string,
+}
+
+export struct PendingFolderItem {
+    folder-id: string,
+    label: string,
+    offered-by-id: string,
+    offered-by-name: string,
+    already-exists: bool,
+}
+
+export struct ShareDeviceItem {
+    id: string,
+    short-id: string,
+    name: string,
+    shared: bool,
+}
+
 global Theme {
     out property <color> bg: #111318;
     out property <color> surface: #181b23;
@@ -240,6 +262,7 @@ component FolderCard inherits Rectangle {
     callback open-folder(string);
     callback rescan-folder(string);
     callback toggle-pause(string, bool);
+    callback edit-folder(string);
 
     border-radius: 10px;
     background: Theme.surface;
@@ -374,6 +397,11 @@ component FolderCard inherits Rectangle {
                     label: item.paused ? "Retomar" : "Pausar";
                     clicked => { root.toggle-pause(item.id, !item.paused); }
                 }
+
+                ActionButton {
+                    label: "Editar";
+                    clicked => { root.edit-folder(item.id); }
+                }
             }
         }
     }
@@ -382,6 +410,7 @@ component FolderCard inherits Rectangle {
 component DeviceCard inherits Rectangle {
     in property <DeviceItem> item;
     callback toggle-pause(string, bool);
+    callback edit-device(string, string);
 
     border-radius: 10px;
     background: Theme.surface;
@@ -448,9 +477,18 @@ component DeviceCard inherits Rectangle {
 
             VerticalLayout {
                 alignment: center;
-                ActionButton {
-                    label: item.paused ? "Retomar" : "Pausar";
-                    clicked => { root.toggle-pause(item.id, !item.paused); }
+                HorizontalLayout {
+                    spacing: 6px;
+
+                    ActionButton {
+                        label: item.paused ? "Retomar" : "Pausar";
+                        clicked => { root.toggle-pause(item.id, !item.paused); }
+                    }
+
+                    ActionButton {
+                        label: "Editar";
+                        clicked => { root.edit-device(item.id, item.name); }
+                    }
                 }
             }
         }
@@ -477,6 +515,8 @@ export component AppWindow inherits Window {
     in property <string> notice-text: "";
     in property <[FolderItem]> folders: [];
     in property <[DeviceItem]> devices: [];
+    in property <[PendingDeviceItem]> pending-devices: [];
+    in property <[PendingFolderItem]> pending-folders: [];
     in property <int> connected-devices-count: 0;
 
     // Environment & systemd --user service state
@@ -521,6 +561,30 @@ export component AppWindow inherits Window {
     in-out property <string> wizard-info: "";
     in-out property <string> wizard-error: "";
 
+    // Edit folder & sharing modal state
+    in-out property <bool> show-edit-folder: false;
+    in-out property <string> edit-folder-id: "";
+    in-out property <string> edit-folder-label: "";
+    in-out property <string> edit-folder-path: "";
+    in-out property <int> edit-folder-type: 0;
+    in-out property <[ShareDeviceItem]> edit-folder-share-devices: [];
+    in-out property <bool> confirm-delete-folder: false;
+
+    // Edit device modal state
+    in-out property <bool> show-edit-device: false;
+    in-out property <string> edit-device-id: "";
+    in-out property <string> edit-device-name: "";
+    in-out property <bool> confirm-delete-device: false;
+
+    // Accept pending folder modal state
+    in-out property <bool> show-accept-folder: false;
+    in-out property <string> accept-folder-id: "";
+    in-out property <string> accept-folder-label: "";
+    in-out property <string> accept-folder-path: "";
+    in-out property <int> accept-folder-type: 0;
+    in-out property <string> accept-folder-offered-by-id: "";
+    in-out property <string> accept-folder-offered-by-name: "";
+
     // Close confirmation modal state
     in-out property <bool> show-close-dialog: false;
     in-out property <bool> closing-in-progress: false;
@@ -533,6 +597,20 @@ export component AppWindow inherits Window {
     callback rescan-folder-clicked(string);
     callback toggle-folder-pause-clicked(string, bool);
     callback toggle-device-pause-clicked(string, bool);
+    callback edit-folder-clicked(string);
+    callback edit-folder-toggle-share(int, bool);
+    callback save-edit-folder-clicked();
+    callback delete-folder-confirmed();
+    callback edit-device-clicked(string, string);
+    callback save-edit-device-clicked();
+    callback delete-device-confirmed();
+    callback copy-text-clicked(string);
+    callback accept-pending-device-clicked(string, string);
+    callback dismiss-pending-device-clicked(string);
+    callback accept-pending-folder-clicked(string, string, string, string, bool);
+    callback confirm-accept-folder-clicked();
+    callback dismiss-pending-folder-clicked(string, string);
+    callback pick-folder-clicked(int);
     callback auto-detect-clicked();
     callback save-settings-clicked();
 
@@ -724,6 +802,117 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Pending Device & Folder Requests
+        if root.pending-devices.length > 0 || root.pending-folders.length > 0 : VerticalLayout {
+            spacing: 6px;
+
+            for pd in root.pending-devices : Rectangle {
+                border-radius: 8px;
+                background: #2b2214;
+                border-width: 1px;
+                border-color: #5e4923;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: "Novo dispositivo pedindo conexão: " + pd.name + " (" + pd.short-id + ")";
+                            color: #ffd58a;
+                            font-size: 12px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        if pd.address != "" : Text {
+                            text: "Endereço: " + pd.address;
+                            color: #c7a974;
+                            font-size: 11px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                label: "Aceitar";
+                                primary: true;
+                                clicked => { root.accept-pending-device-clicked(pd.id, pd.name); }
+                            }
+                            ActionButton {
+                                label: "Recusar";
+                                danger: true;
+                                clicked => { root.dismiss-pending-device-clicked(pd.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for pf in root.pending-folders : Rectangle {
+                border-radius: 8px;
+                background: #2b2214;
+                border-width: 1px;
+                border-color: #5e4923;
+
+                HorizontalLayout {
+                    padding: 10px;
+                    spacing: 12px;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+
+                        Text {
+                            text: pf.offered-by-name + " quer compartilhar a pasta \"" + pf.label + "\"";
+                            color: #ffd58a;
+                            font-size: 12px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: pf.already-exists
+                                ? "ID: " + pf.folder-id + " · já existe localmente (será vinculada)"
+                                : "ID: " + pf.folder-id + " · você poderá escolher onde salvar";
+                            color: #c7a974;
+                            font-size: 11px;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                label: "Aceitar";
+                                primary: true;
+                                clicked => {
+                                    root.accept-pending-folder-clicked(
+                                        pf.folder-id,
+                                        pf.label,
+                                        pf.offered-by-id,
+                                        pf.offered-by-name,
+                                        pf.already-exists
+                                    );
+                                }
+                            }
+                            ActionButton {
+                                label: "Recusar";
+                                danger: true;
+                                clicked => {
+                                    root.dismiss-pending-folder-clicked(pf.folder-id, pf.offered-by-id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Main Content: Pastas
         if root.active-tab == 0 : ScrollView {
             vertical-stretch: 1;
@@ -793,9 +982,17 @@ export component AppWindow inherits Window {
                                     color: Theme.text-secondary;
                                     font-size: 11px;
                                 }
-                                LineEdit {
-                                    text <=> root.new-folder-path;
-                                    placeholder-text: "~/Sync";
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.new-folder-path;
+                                        placeholder-text: "~/Sync";
+                                    }
+                                    ActionButton {
+                                        label: "Procurar...";
+                                        clicked => { root.pick-folder-clicked(0); }
+                                    }
                                 }
                             }
                         }
@@ -902,6 +1099,7 @@ export component AppWindow inherits Window {
                     open-folder(p) => { root.open-folder-clicked(p); }
                     rescan-folder(id) => { root.rescan-folder-clicked(id); }
                     toggle-pause(id, paused) => { root.toggle-folder-pause-clicked(id, paused); }
+                    edit-folder(id) => { root.edit-folder-clicked(id); }
                 }
             }
         }
@@ -1041,6 +1239,7 @@ export component AppWindow inherits Window {
                 for dev in root.devices : DeviceCard {
                     item: dev;
                     toggle-pause(id, paused) => { root.toggle-device-pause-clicked(id, paused); }
+                    edit-device(id, name) => { root.edit-device-clicked(id, name); }
                 }
             }
         }
@@ -1615,6 +1814,10 @@ export component AppWindow inherits Window {
                                             text <=> root.new-folder-path;
                                             placeholder-text: "Caminho local (ex.: ~/Sync)";
                                         }
+                                        ActionButton {
+                                            label: "Procurar...";
+                                            clicked => { root.pick-folder-clicked(0); }
+                                        }
                                     }
 
                                     HorizontalLayout {
@@ -1750,6 +1953,472 @@ export component AppWindow inherits Window {
                             primary: true;
                             clicked => { root.wizard-finish-clicked(); }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // Edit Folder & Sharing Modal Overlay
+    if root.show-edit-folder : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => {
+                root.show-edit-folder = false;
+                root.confirm-delete-folder = false;
+            }
+        }
+
+        Rectangle {
+            width: Math.min(540px, parent.width - 32px);
+            height: Math.min(520px, parent.height - 32px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    Text {
+                        text: "Editar Pasta";
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: "ID: " + root.edit-folder-id + "  ·  " + root.edit-folder-path;
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Rótulo";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    LineEdit {
+                        text <=> root.edit-folder-label;
+                        placeholder-text: "Nome exibido da pasta";
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "Tipo de sincronização";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        ChoiceChip {
+                            label: "Enviar e Receber";
+                            selected: root.edit-folder-type == 0;
+                            clicked => { root.edit-folder-type = 0; }
+                        }
+                        ChoiceChip {
+                            label: "Somente Enviar";
+                            selected: root.edit-folder-type == 1;
+                            clicked => { root.edit-folder-type = 1; }
+                        }
+                        ChoiceChip {
+                            label: "Somente Receber";
+                            selected: root.edit-folder-type == 2;
+                            clicked => { root.edit-folder-type = 2; }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    vertical-stretch: 1;
+
+                    Text {
+                        text: "Compartilhar com dispositivos";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        border-radius: 8px;
+                        background: Theme.surface-alt;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 10px;
+                                alignment: start;
+                                spacing: 8px;
+
+                                if root.edit-folder-share-devices.length == 0 : Text {
+                                    text: "Nenhum dispositivo remoto cadastrado ainda.";
+                                    color: Theme.text-muted;
+                                    font-size: 12px;
+                                }
+
+                                for dev[idx] in root.edit-folder-share-devices : CheckBox {
+                                    text: dev.name + " (" + dev.short-id + ")";
+                                    checked: dev.shared;
+                                    toggled => {
+                                        root.edit-folder-toggle-share(idx, self.checked);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.confirm-delete-folder : Rectangle {
+                    border-radius: 8px;
+                    background: #2e1619;
+                    border-width: 1px;
+                    border-color: #61272e;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Remover esta pasta do Syncthing? Seus arquivos no disco NÃO serão apagados.";
+                            color: Theme.err;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                ActionButton {
+                                    label: "Não";
+                                    clicked => { root.confirm-delete-folder = false; }
+                                }
+                                ActionButton {
+                                    label: "Confirmar";
+                                    danger: true;
+                                    clicked => { root.delete-folder-confirmed(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    ActionButton {
+                        label: "Remover do Syncthing";
+                        danger: true;
+                        enabled: !root.confirm-delete-folder;
+                        clicked => { root.confirm-delete-folder = true; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        ActionButton {
+                            label: "Cancelar";
+                            clicked => {
+                                root.show-edit-folder = false;
+                                root.confirm-delete-folder = false;
+                            }
+                        }
+
+                        ActionButton {
+                            label: "Salvar";
+                            primary: true;
+                            clicked => { root.save-edit-folder-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Edit Device Modal Overlay
+    if root.show-edit-device : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => {
+                root.show-edit-device = false;
+                root.confirm-delete-device = false;
+            }
+        }
+
+        Rectangle {
+            width: Math.min(480px, parent.width - 32px);
+            height: edit-dev-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            TouchArea {}
+
+            edit-dev-layout := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                Text {
+                    text: "Editar Dispositivo";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Nome";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    LineEdit {
+                        text <=> root.edit-device-name;
+                        placeholder-text: "Nome do dispositivo";
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "ID completo";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text: root.edit-device-id;
+                            read-only: true;
+                        }
+                        ActionButton {
+                            label: "Copiar ID";
+                            clicked => { root.copy-text-clicked(root.edit-device-id); }
+                        }
+                    }
+                }
+
+                if root.confirm-delete-device : Rectangle {
+                    border-radius: 8px;
+                    background: #2e1619;
+                    border-width: 1px;
+                    border-color: #61272e;
+
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Remover este dispositivo da lista do Syncthing?";
+                            color: Theme.err;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                ActionButton {
+                                    label: "Não";
+                                    clicked => { root.confirm-delete-device = false; }
+                                }
+                                ActionButton {
+                                    label: "Confirmar";
+                                    danger: true;
+                                    clicked => { root.delete-device-confirmed(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    ActionButton {
+                        label: "Remover";
+                        danger: true;
+                        enabled: !root.confirm-delete-device;
+                        clicked => { root.confirm-delete-device = true; }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        ActionButton {
+                            label: "Cancelar";
+                            clicked => {
+                                root.show-edit-device = false;
+                                root.confirm-delete-device = false;
+                            }
+                        }
+
+                        ActionButton {
+                            label: "Salvar";
+                            primary: true;
+                            clicked => { root.save-edit-device-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Accept Pending Folder Modal Overlay
+    if root.show-accept-folder : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => { root.show-accept-folder = false; }
+        }
+
+        Rectangle {
+            width: Math.min(520px, parent.width - 32px);
+            height: accept-folder-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            TouchArea {}
+
+            accept-folder-layout := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                VerticalLayout {
+                    spacing: 3px;
+                    Text {
+                        text: "Aceitar Pasta Compartilhada";
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 700;
+                    }
+                    Text {
+                        text: root.accept-folder-offered-by-name + " compartilhou a pasta (ID: " + root.accept-folder-id + ")";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Rótulo local";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    LineEdit {
+                        text <=> root.accept-folder-label;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Onde salvar neste dispositivo";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.accept-folder-path;
+                            placeholder-text: "~/Sync";
+                        }
+                        ActionButton {
+                            label: "Procurar...";
+                            clicked => { root.pick-folder-clicked(1); }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "Tipo de sincronização";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        ChoiceChip {
+                            label: "Enviar e Receber";
+                            selected: root.accept-folder-type == 0;
+                            clicked => { root.accept-folder-type = 0; }
+                        }
+                        ChoiceChip {
+                            label: "Somente Enviar";
+                            selected: root.accept-folder-type == 1;
+                            clicked => { root.accept-folder-type = 1; }
+                        }
+                        ChoiceChip {
+                            label: "Somente Receber";
+                            selected: root.accept-folder-type == 2;
+                            clicked => { root.accept-folder-type = 2; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    ActionButton {
+                        label: "Cancelar";
+                        clicked => { root.show-accept-folder = false; }
+                    }
+                    ActionButton {
+                        label: "Aceitar e Sincronizar";
+                        primary: true;
+                        clicked => { root.confirm-accept-folder-clicked(); }
                     }
                 }
             }

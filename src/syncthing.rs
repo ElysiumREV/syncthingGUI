@@ -21,6 +21,7 @@ pub struct FolderSnapshot {
     pub label: String,
     pub path: String,
     pub folder_type: String,
+    pub folder_type_raw: String,
     pub paused: bool,
     pub state_label: String,
     pub state_tone: i32,
@@ -30,6 +31,23 @@ pub struct FolderSnapshot {
     pub need_files: u64,
     pub need_bytes: u64,
     pub error_message: String,
+    pub shared_device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingDevice {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingFolder {
+    pub folder_id: String,
+    pub label: String,
+    pub offered_by_id: String,
+    pub offered_by_name: String,
+    pub already_exists_locally: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +75,8 @@ pub struct SyncthingSnapshot {
     pub total_out_bytes: u64,
     pub folders: Vec<FolderSnapshot>,
     pub devices: Vec<DeviceSnapshot>,
+    pub pending_devices: Vec<PendingDevice>,
+    pub pending_folders: Vec<PendingFolder>,
     pub system_errors: Vec<String>,
 }
 
@@ -131,6 +151,16 @@ impl SyncthingClient {
         Ok(())
     }
 
+    fn delete(&self, path: &str) -> Result<(), String> {
+        let url = format!("{}{}", self.base_url, path);
+        self.agent
+            .delete(&url)
+            .header("X-API-Key", &self.api_key)
+            .call()
+            .map_err(|e| format_ureq_error(e, &self.base_url))?;
+        Ok(())
+    }
+
     pub fn fetch_snapshot(
         &self,
         prev_sample: Option<&RateSample>,
@@ -141,6 +171,12 @@ impl SyncthingClient {
         let config_devices: Vec<ApiConfigDevice> = self.get_json("/rest/config/devices")?;
         let connections: ApiConnectionsResponse = self.get_json("/rest/system/connections")?;
         let errors_resp: ApiSystemErrors = self.get_json("/rest/system/error").unwrap_or_default();
+        let pending_devs_map: HashMap<String, ApiPendingDevice> = self
+            .get_json("/rest/cluster/pending/devices")
+            .unwrap_or_default();
+        let pending_folders_map: HashMap<String, ApiPendingFolderEntry> = self
+            .get_json("/rest/cluster/pending/folders")
+            .unwrap_or_default();
 
         let now = Instant::now();
         let (down_rate_bps, up_rate_bps) = if let Some(prev) = prev_sample {
@@ -203,11 +239,19 @@ impl SyncthingClient {
                 f.label
             };
 
+            let shared_device_ids: Vec<String> = f
+                .devices
+                .into_iter()
+                .map(|d| d.device_id)
+                .filter(|id| !id.is_empty() && id != &status.my_id)
+                .collect();
+
             folders.push(FolderSnapshot {
                 id: f.id,
                 label,
                 path: f.path,
                 folder_type: translate_folder_type(&f.folder_type).to_string(),
+                folder_type_raw: f.folder_type,
                 paused: f.paused,
                 state_label: state_label.to_string(),
                 state_tone,
@@ -217,6 +261,7 @@ impl SyncthingClient {
                 need_files: db_status.need_files,
                 need_bytes: db_status.need_bytes,
                 error_message,
+                shared_device_ids,
             });
         }
         folders.sort_by_key(|a| a.label.to_lowercase());
@@ -252,6 +297,52 @@ impl SyncthingClient {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
+        let mut device_names_by_id: HashMap<String, String> = HashMap::new();
+        for d in &devices {
+            device_names_by_id.insert(d.id.clone(), d.name.clone());
+        }
+
+        let mut pending_devices: Vec<PendingDevice> = pending_devs_map
+            .into_iter()
+            .map(|(id, info)| {
+                let name = if info.name.trim().is_empty() {
+                    crate::format::short_device_id(&id)
+                } else {
+                    info.name
+                };
+                PendingDevice {
+                    id,
+                    name,
+                    address: info.address,
+                }
+            })
+            .collect();
+        pending_devices.sort_by_key(|d| d.name.to_lowercase());
+
+        let mut pending_folders: Vec<PendingFolder> = Vec::new();
+        for (folder_id, entry) in pending_folders_map {
+            let already_exists_locally = folders.iter().any(|f| f.id == folder_id);
+            for (offered_by_id, offer) in entry.offered_by {
+                let offered_by_name = device_names_by_id
+                    .get(&offered_by_id)
+                    .cloned()
+                    .unwrap_or_else(|| crate::format::short_device_id(&offered_by_id));
+                let label = if offer.label.trim().is_empty() {
+                    folder_id.clone()
+                } else {
+                    offer.label
+                };
+                pending_folders.push(PendingFolder {
+                    folder_id: folder_id.clone(),
+                    label,
+                    offered_by_id,
+                    offered_by_name,
+                    already_exists_locally,
+                });
+            }
+        }
+        pending_folders.sort_by_key(|f| f.label.to_lowercase());
+
         let system_errors = errors_resp
             .errors
             .unwrap_or_default()
@@ -271,6 +362,8 @@ impl SyncthingClient {
                 total_out_bytes: connections.total.out_bytes_total,
                 folders,
                 devices,
+                pending_devices,
+                pending_folders,
                 system_errors,
             },
             sample,
@@ -455,6 +548,155 @@ impl SyncthingClient {
 
         Ok(())
     }
+
+    pub fn update_folder(
+        &self,
+        folder_id: &str,
+        label: &str,
+        folder_type: &str,
+        shared_device_ids: &[String],
+    ) -> Result<(), String> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("O rótulo da pasta não pode ficar vazio.".to_string());
+        }
+
+        let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
+        let mut device_entries = Vec::new();
+        if !status.my_id.is_empty() {
+            device_entries.push(json!({ "deviceID": status.my_id }));
+        }
+        for dev_id in shared_device_ids {
+            if !dev_id.is_empty() && dev_id != &status.my_id {
+                device_entries.push(json!({ "deviceID": dev_id }));
+            }
+        }
+
+        let path = format!("/rest/config/folders/{}", url_encode(folder_id));
+        self.patch_json(
+            &path,
+            &json!({
+                "label": label,
+                "type": folder_type,
+                "devices": device_entries,
+            }),
+        )
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> Result<(), String> {
+        let path = format!("/rest/config/folders/{}", url_encode(folder_id));
+        self.delete(&path)
+    }
+
+    pub fn rename_device(&self, device_id: &str, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Informe um nome válido para o dispositivo.".to_string());
+        }
+        let path = format!("/rest/config/devices/{}", url_encode(device_id));
+        self.patch_json(&path, &json!({ "name": trimmed }))
+    }
+
+    pub fn delete_device(&self, device_id: &str) -> Result<(), String> {
+        let path = format!("/rest/config/devices/{}", url_encode(device_id));
+        self.delete(&path)
+    }
+
+    pub fn dismiss_pending_device(&self, device_id: &str) -> Result<(), String> {
+        let path = format!(
+            "/rest/cluster/pending/devices?device={}",
+            url_encode(device_id)
+        );
+        self.delete(&path)
+    }
+
+    pub fn dismiss_pending_folder(&self, folder_id: &str, device_id: &str) -> Result<(), String> {
+        let path = format!(
+            "/rest/cluster/pending/folders?folder={}&device={}",
+            url_encode(folder_id),
+            url_encode(device_id)
+        );
+        self.delete(&path)
+    }
+
+    pub fn accept_pending_folder(
+        &self,
+        folder_id: &str,
+        label: &str,
+        raw_path: &str,
+        folder_type: &str,
+        offered_by_device_id: &str,
+    ) -> Result<(), String> {
+        let existing_folders: Vec<Value> = self
+            .get_json("/rest/config/folders")
+            .unwrap_or_default();
+
+        if let Some(existing) = existing_folders
+            .into_iter()
+            .find(|f| f.get("id").and_then(Value::as_str) == Some(folder_id))
+        {
+            let mut devs = existing
+                .get("devices")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let already_has = devs.iter().any(|entry| {
+                entry
+                    .get("deviceID")
+                    .and_then(Value::as_str)
+                    .map(|id| id == offered_by_device_id)
+                    .unwrap_or(false)
+            });
+            if !already_has {
+                devs.push(json!({ "deviceID": offered_by_device_id }));
+                let patch_path = format!("/rest/config/folders/{}", url_encode(folder_id));
+                self.patch_json(&patch_path, &json!({ "devices": devs }))?;
+            }
+            return Ok(());
+        }
+
+        let label = label.trim();
+        let raw_path = raw_path.trim();
+        if raw_path.is_empty() {
+            return Err("Informe o caminho local onde a pasta será salva.".to_string());
+        }
+
+        let resolved_path = expand_tilde(raw_path);
+        fs::create_dir_all(&resolved_path).map_err(|e| {
+            format!(
+                "Não foi possível criar a pasta {}: {e}",
+                resolved_path.display()
+            )
+        })?;
+
+        let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
+        let mut device_entries = Vec::new();
+        if !status.my_id.is_empty() {
+            device_entries.push(json!({ "deviceID": status.my_id }));
+        }
+        if !offered_by_device_id.is_empty() && offered_by_device_id != status.my_id {
+            device_entries.push(json!({ "deviceID": offered_by_device_id }));
+        }
+
+        let mut folder_obj: Value = self
+            .get_json("/rest/config/defaults/folder")
+            .unwrap_or_else(|_| json!({}));
+
+        let effective_label = if label.is_empty() { folder_id } else { label };
+        if let Some(map) = folder_obj.as_object_mut() {
+            map.insert("id".to_string(), json!(folder_id));
+            map.insert("label".to_string(), json!(effective_label));
+            map.insert(
+                "path".to_string(),
+                json!(resolved_path.to_string_lossy().to_string()),
+            );
+            map.insert("type".to_string(), json!(folder_type));
+            map.insert("paused".to_string(), json!(false));
+            map.insert("devices".to_string(), Value::Array(device_entries));
+        }
+
+        self.post_json("/rest/config/folders", &folder_obj)
+    }
 }
 
 pub fn folder_type_from_index(idx: i32) -> &'static str {
@@ -462,6 +704,14 @@ pub fn folder_type_from_index(idx: i32) -> &'static str {
         1 => "sendonly",
         2 => "receiveonly",
         _ => "sendreceive",
+    }
+}
+
+pub fn folder_type_to_index(folder_type: &str) -> i32 {
+    match folder_type {
+        "sendonly" => 1,
+        "receiveonly" => 2,
+        _ => 0,
     }
 }
 
@@ -546,6 +796,35 @@ struct ApiConfigFolder {
     folder_type: String,
     #[serde(default)]
     paused: bool,
+    #[serde(default)]
+    devices: Vec<ApiFolderDeviceRef>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiFolderDeviceRef {
+    #[serde(rename = "deviceID", default)]
+    device_id: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiPendingDevice {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    address: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiPendingFolderEntry {
+    #[serde(default)]
+    offered_by: HashMap<String, ApiPendingFolderOffer>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiPendingFolderOffer {
+    #[serde(default)]
+    label: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
