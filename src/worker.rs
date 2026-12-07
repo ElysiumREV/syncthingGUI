@@ -906,6 +906,7 @@ fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
         .collect();
 
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        let was_disconnected = !ui.get_connected();
         ui.set_connected(true);
         ui.set_version_text(version.into());
         ui.set_local_id_text(local_id.into());
@@ -917,7 +918,9 @@ fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
         ui.set_down_rate_text(down_rate.into());
         ui.set_up_rate_text(up_rate.into());
         ui.set_total_traffic_text(total_traffic.into());
-        ui.set_banner_error(sys_error.into());
+        if !sys_error.is_empty() || was_disconnected {
+            ui.set_banner_error(sys_error.into());
+        }
         ui.set_connected_devices_count(connected_devices);
         ui.set_folders(ModelRc::from(Rc::new(VecModel::from(folder_items))));
         ui.set_devices(ModelRc::from(Rc::new(VecModel::from(device_items))));

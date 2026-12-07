@@ -511,8 +511,8 @@ export component AppWindow inherits Window {
     in property <string> down-rate-text: "0 B/s";
     in property <string> up-rate-text: "0 B/s";
     in property <string> total-traffic-text: "";
-    in property <string> banner-error: "";
-    in property <string> notice-text: "";
+    in-out property <string> banner-error: "";
+    in-out property <string> notice-text: "";
     in property <[FolderItem]> folders: [];
     in property <[DeviceItem]> devices: [];
     in property <[PendingDeviceItem]> pending-devices: [];
@@ -779,6 +779,11 @@ export component AppWindow inherits Window {
                             label: "Configurar";
                             clicked => { root.active-tab = 2; }
                         }
+
+                        if root.connected : ActionButton {
+                            label: "×";
+                            clicked => { root.banner-error = ""; }
+                        }
                     }
                 }
             }
@@ -793,11 +798,21 @@ export component AppWindow inherits Window {
 
             HorizontalLayout {
                 padding: 9px;
+                spacing: 10px;
                 Text {
                     text: root.notice-text;
                     color: #9ec0ff;
                     font-size: 12px;
                     wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        label: "×";
+                        clicked => { root.notice-text = ""; }
+                    }
                 }
             }
         }
@@ -1359,7 +1374,7 @@ export component AppWindow inherits Window {
                             }
 
                             CheckBox {
-                                text: "Iniciar Syncthing automaticamente com o usuário (systemctl --user enable)";
+                                text: "Iniciar Syncthing automaticamente com o usuário";
                                 checked: root.service-enabled;
                                 enabled: !root.service-busy;
                                 toggled => {
@@ -1691,7 +1706,7 @@ export component AppWindow inherits Window {
                             }
 
                             if root.service-available : CheckBox {
-                                text: "Habilitar inicialização automática com o usuário (systemctl --user enable)";
+                                text: "Iniciar automaticamente com o usuário (systemd)";
                                 checked <=> root.wizard-enable-autostart;
                                 enabled: !root.wizard-busy;
                             }
@@ -2442,7 +2457,7 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            width: Math.min(460px, parent.width - 32px);
+            width: Math.min(480px, parent.width - 32px);
             height: modal-layout.preferred-height;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -2478,9 +2493,20 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
 
-                if !root.closing-in-progress : CheckBox {
-                    text: "Lembrar minha escolha (pode mudar depois em Serviço e Conexão)";
-                    checked <=> root.remember-close-choice;
+                if !root.closing-in-progress : VerticalLayout {
+                    spacing: 3px;
+
+                    CheckBox {
+                        text: "Lembrar minha escolha";
+                        checked <=> root.remember-close-choice;
+                    }
+
+                    Text {
+                        text: "Você pode mudar essa preferência depois em Serviço e Conexão.";
+                        color: Theme.text-muted;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
                 }
 
                 HorizontalLayout {

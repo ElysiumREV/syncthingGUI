@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -185,6 +186,98 @@ pub fn start_syncthing_daemon() -> Result<(), String> {
     cmd.spawn()
         .map_err(|e| format!("Falha ao iniciar o processo syncthing: {e}"))?;
     Ok(())
+}
+
+pub fn open_folder_in_file_manager(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("A pasta não existe no disco: {}", path.display()));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mime_default = Command::new("xdg-mime")
+            .args(["query", "default", "inode/directory"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+
+        // Ignore kitty-open.desktop which claims inode/directory by default on Arch
+        // when no explicit graphical file manager is configured in mimeapps.list.
+        let has_usable_mime_default =
+            !mime_default.is_empty() && !mime_default.eq_ignore_ascii_case("kitty-open.desktop");
+
+        if has_usable_mime_default {
+            for (bin, prefix) in [("gio", &["open"][..]), ("xdg-open", &[][..])] {
+                if spawn_detached(bin, prefix, path) {
+                    return Ok(());
+                }
+            }
+        }
+
+        for fm in [
+            "dolphin",
+            "thunar",
+            "nautilus",
+            "nemo",
+            "pcmanfm-qt",
+            "pcmanfm",
+            "cosmic-files",
+            "caja",
+        ] {
+            if spawn_detached(fm, &[], path) {
+                return Ok(());
+            }
+        }
+
+        for (bin, prefix) in [("gio", &["open"][..]), ("xdg-open", &[][..])] {
+            if spawn_detached(bin, prefix, path) {
+                return Ok(());
+            }
+        }
+
+        Err(format!(
+            "Nenhum gerenciador de arquivos encontrado para abrir {}.",
+            path.display()
+        ))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir Explorer em {}: {e}", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+    {
+        Command::new("open")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Falha ao abrir pasta {}: {e}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_detached(bin: &str, prefix_args: &[&str], target: &Path) -> bool {
+    Command::new(bin)
+        .args(prefix_args)
+        .arg(target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
 }
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {

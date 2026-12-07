@@ -100,9 +100,15 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_open_web_ui_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let url = normalize_base_url(&ui.get_settings_url());
-                if let Err(err) = open::that(&url) {
-                    ui.set_banner_error(format!("Falha ao abrir Web UI ({url}): {err}").into());
-                }
+                let ui_weak = ui_weak.clone();
+                std::thread::spawn(move || {
+                    if let Err(err) = open::that_detached(&url) {
+                        let msg = format!("Falha ao abrir Web UI ({url}): {err}");
+                        let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                            ui.set_banner_error(msg.into());
+                        });
+                    }
+                });
             }
         });
     }
@@ -111,13 +117,14 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_open_folder_clicked(move |path| {
             let resolved = expand_tilde(path.as_str());
-            if let Err(err) = open::that(&resolved) {
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_banner_error(
-                        format!("Falha ao abrir pasta {}: {err}", resolved.display()).into(),
-                    );
+            let ui_weak = ui_weak.clone();
+            std::thread::spawn(move || {
+                if let Err(err) = service::open_folder_in_file_manager(&resolved) {
+                    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                        ui.set_banner_error(err.into());
+                    });
                 }
-            }
+            });
         });
     }
 
