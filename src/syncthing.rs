@@ -1,0 +1,442 @@
+use crate::config::AppSettings;
+use crate::format::{compute_progress_percent, translate_folder_state, translate_folder_type};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use ureq::tls::{TlsConfig, TlsProvider};
+use ureq::Agent;
+
+#[derive(Debug, Clone)]
+pub struct RateSample {
+    pub timestamp: Instant,
+    pub in_bytes: u64,
+    pub out_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderSnapshot {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub folder_type: String,
+    pub paused: bool,
+    pub state_label: String,
+    pub state_tone: i32,
+    pub progress: f32,
+    pub global_files: u64,
+    pub global_bytes: u64,
+    pub need_files: u64,
+    pub need_bytes: u64,
+    pub error_message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceSnapshot {
+    pub id: String,
+    pub name: String,
+    pub paused: bool,
+    pub connected: bool,
+    pub address: String,
+    pub conn_type: String,
+    pub client_version: String,
+    pub in_bytes_total: u64,
+    pub out_bytes_total: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncthingSnapshot {
+    pub my_id: String,
+    pub version: String,
+    pub uptime_secs: u64,
+    pub down_rate_bps: f64,
+    pub up_rate_bps: f64,
+    pub total_in_bytes: u64,
+    pub total_out_bytes: u64,
+    pub folders: Vec<FolderSnapshot>,
+    pub devices: Vec<DeviceSnapshot>,
+    pub system_errors: Vec<String>,
+}
+
+pub struct SyncthingClient {
+    agent: Agent,
+    base_url: String,
+    api_key: String,
+}
+
+impl SyncthingClient {
+    pub fn new(settings: &AppSettings) -> Self {
+        let tls_config = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .disable_verification(settings.ignore_tls_errors)
+            .build();
+
+        let agent: Agent = Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(2)))
+            .timeout_global(Some(Duration::from_secs(5)))
+            .tls_config(tls_config)
+            .build()
+            .into();
+
+        Self {
+            agent,
+            base_url: settings.base_url.trim_end_matches('/').to_string(),
+            api_key: settings.api_key.trim().to_string(),
+        }
+    }
+
+    fn get_json<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        let url = format!("{}{}", self.base_url, path);
+        let resp = self
+            .agent
+            .get(&url)
+            .header("X-API-Key", &self.api_key)
+            .call()
+            .map_err(|e| format_ureq_error(e, &self.base_url))?;
+
+        resp.into_body()
+            .read_json::<T>()
+            .map_err(|e| format!("Resposta inválida da API ({path}): {e}"))
+    }
+
+    fn post_empty(&self, path: &str) -> Result<(), String> {
+        let url = format!("{}{}", self.base_url, path);
+        self.agent
+            .post(&url)
+            .header("X-API-Key", &self.api_key)
+            .send_empty()
+            .map_err(|e| format_ureq_error(e, &self.base_url))?;
+        Ok(())
+    }
+
+    fn patch_json<B: Serialize>(&self, path: &str, body: &B) -> Result<(), String> {
+        let url = format!("{}{}", self.base_url, path);
+        self.agent
+            .patch(&url)
+            .header("X-API-Key", &self.api_key)
+            .send_json(body)
+            .map_err(|e| format_ureq_error(e, &self.base_url))?;
+        Ok(())
+    }
+
+    pub fn fetch_snapshot(
+        &self,
+        prev_sample: Option<&RateSample>,
+    ) -> Result<(SyncthingSnapshot, RateSample), String> {
+        let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
+        let version: ApiSystemVersion = self.get_json("/rest/system/version").unwrap_or_default();
+        let config_folders: Vec<ApiConfigFolder> = self.get_json("/rest/config/folders")?;
+        let config_devices: Vec<ApiConfigDevice> = self.get_json("/rest/config/devices")?;
+        let connections: ApiConnectionsResponse = self.get_json("/rest/system/connections")?;
+        let errors_resp: ApiSystemErrors = self.get_json("/rest/system/error").unwrap_or_default();
+
+        let now = Instant::now();
+        let (down_rate_bps, up_rate_bps) = if let Some(prev) = prev_sample {
+            let dt = now.duration_since(prev.timestamp).as_secs_f64();
+            if dt > 0.05 {
+                let d_in = connections.total.in_bytes_total.saturating_sub(prev.in_bytes) as f64;
+                let d_out = connections
+                    .total
+                    .out_bytes_total
+                    .saturating_sub(prev.out_bytes) as f64;
+                (d_in / dt, d_out / dt)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let sample = RateSample {
+            timestamp: now,
+            in_bytes: connections.total.in_bytes_total,
+            out_bytes: connections.total.out_bytes_total,
+        };
+
+        let mut folders = Vec::with_capacity(config_folders.len());
+        for f in config_folders {
+            let db_status = if f.paused {
+                ApiFolderStatus::default()
+            } else {
+                let query = format!("/rest/db/status?folder={}", url_encode(&f.id));
+                self.get_json::<ApiFolderStatus>(&query).unwrap_or_default()
+            };
+
+            let has_error = !db_status.error.is_empty() || db_status.errors > 0 || db_status.pull_errors > 0;
+            let (state_label, state_tone) =
+                translate_folder_state(&db_status.state, f.paused, has_error);
+            let progress = if f.paused {
+                100.0
+            } else {
+                compute_progress_percent(
+                    db_status.global_bytes,
+                    db_status.in_sync_bytes,
+                    db_status.need_files,
+                )
+            };
+
+            let error_message = if !db_status.error.is_empty() {
+                db_status.error
+            } else if db_status.pull_errors > 0 {
+                format!("{} erro(s) ao sincronizar", db_status.pull_errors)
+            } else if db_status.errors > 0 {
+                format!("{} erro(s) na pasta", db_status.errors)
+            } else {
+                String::new()
+            };
+
+            let label = if f.label.trim().is_empty() {
+                f.id.clone()
+            } else {
+                f.label
+            };
+
+            folders.push(FolderSnapshot {
+                id: f.id,
+                label,
+                path: f.path,
+                folder_type: translate_folder_type(&f.folder_type).to_string(),
+                paused: f.paused,
+                state_label: state_label.to_string(),
+                state_tone,
+                progress,
+                global_files: db_status.global_files,
+                global_bytes: db_status.global_bytes,
+                need_files: db_status.need_files,
+                need_bytes: db_status.need_bytes,
+                error_message,
+            });
+        }
+        folders.sort_by_key(|a| a.label.to_lowercase());
+
+        let mut devices = Vec::new();
+        for d in config_devices {
+            if d.device_id == status.my_id {
+                continue;
+            }
+            let conn = connections.connections.get(&d.device_id);
+            let name = if d.name.trim().is_empty() {
+                crate::format::short_device_id(&d.device_id)
+            } else {
+                d.name
+            };
+            devices.push(DeviceSnapshot {
+                id: d.device_id,
+                name,
+                paused: d.paused,
+                connected: conn.map(|c| c.connected).unwrap_or(false),
+                address: conn.map(|c| c.address.clone()).unwrap_or_default(),
+                conn_type: conn.map(|c| c.conn_type.clone()).unwrap_or_default(),
+                client_version: conn.map(|c| c.client_version.clone()).unwrap_or_default(),
+                in_bytes_total: conn.map(|c| c.in_bytes_total).unwrap_or(0),
+                out_bytes_total: conn.map(|c| c.out_bytes_total).unwrap_or(0),
+            });
+        }
+        devices.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+
+        let system_errors = errors_resp
+            .errors
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.message)
+            .collect();
+
+        Ok((
+            SyncthingSnapshot {
+                my_id: status.my_id,
+                version: version.version,
+                uptime_secs: status.uptime,
+                down_rate_bps,
+                up_rate_bps,
+                total_in_bytes: connections.total.in_bytes_total,
+                total_out_bytes: connections.total.out_bytes_total,
+                folders,
+                devices,
+                system_errors,
+            },
+            sample,
+        ))
+    }
+
+    pub fn rescan_folder(&self, folder_id: &str) -> Result<(), String> {
+        let path = format!("/rest/db/scan?folder={}", url_encode(folder_id));
+        self.post_empty(&path)
+    }
+
+    pub fn rescan_all(&self) -> Result<(), String> {
+        self.post_empty("/rest/db/scan")
+    }
+
+    pub fn set_folder_paused(&self, folder_id: &str, paused: bool) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct PausePatch {
+            paused: bool,
+        }
+        let path = format!("/rest/config/folders/{}", url_encode(folder_id));
+        self.patch_json(&path, &PausePatch { paused })
+    }
+
+    pub fn set_device_paused(&self, device_id: &str, paused: bool) -> Result<(), String> {
+        #[derive(Serialize)]
+        struct PausePatch {
+            paused: bool,
+        }
+        let path = format!("/rest/config/devices/{}", url_encode(device_id));
+        self.patch_json(&path, &PausePatch { paused })
+    }
+}
+
+fn format_ureq_error(err: ureq::Error, base_url: &str) -> String {
+    match err {
+        ureq::Error::StatusCode(403) | ureq::Error::StatusCode(401) => {
+            "API Key inválida ou não autorizada (HTTP 403). Verifique nas Configurações.".to_string()
+        }
+        ureq::Error::StatusCode(code) => {
+            format!("Syncthing retornou erro HTTP {code}.")
+        }
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+            format!("Não foi possível conectar ao Syncthing em {base_url}. O serviço está rodando?")
+        }
+        ureq::Error::Timeout(_) => {
+            format!("Tempo limite esgotado ao conectar em {base_url}.")
+        }
+        other => format!("Erro de conexão com Syncthing: {other}"),
+    }
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "%{byte:02X}");
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiSystemStatus {
+    #[serde(rename = "myID", default)]
+    my_id: String,
+    #[serde(default)]
+    uptime: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiSystemVersion {
+    #[serde(default)]
+    version: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiConfigFolder {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    path: String,
+    #[serde(rename = "type", default)]
+    folder_type: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiConfigDevice {
+    #[serde(rename = "deviceID", default)]
+    device_id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    paused: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiFolderStatus {
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    global_bytes: u64,
+    #[serde(default)]
+    global_files: u64,
+    #[serde(default)]
+    in_sync_bytes: u64,
+    #[serde(default)]
+    need_bytes: u64,
+    #[serde(default)]
+    need_files: u64,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    errors: u64,
+    #[serde(default)]
+    pull_errors: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiConnectionsResponse {
+    #[serde(default)]
+    total: ApiConnectionTotals,
+    #[serde(default)]
+    connections: HashMap<String, ApiDeviceConnection>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiConnectionTotals {
+    #[serde(default)]
+    in_bytes_total: u64,
+    #[serde(default)]
+    out_bytes_total: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiDeviceConnection {
+    #[serde(default)]
+    connected: bool,
+    #[serde(default)]
+    address: String,
+    #[serde(rename = "type", default)]
+    conn_type: String,
+    #[serde(default)]
+    client_version: String,
+    #[serde(default)]
+    in_bytes_total: u64,
+    #[serde(default)]
+    out_bytes_total: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiSystemErrors {
+    errors: Option<Vec<ApiErrorEntry>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiErrorEntry {
+    #[serde(default)]
+    message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_folder_ids() {
+        assert_eq!(url_encode("abc-123_def"), "abc-123_def");
+        assert_eq!(url_encode("my folder/1"), "my%20folder%2F1");
+    }
+}

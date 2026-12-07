@@ -1,0 +1,29 @@
+[package]
+name = "syncthing-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight cross-platform GUI for Syncthing built with Rust and Slint"
+
+[dependencies]
+directories = "6"
+open = "5"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+slint = { version = "1", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "backend-winit",
+    "renderer-software",
+] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
+
+[build-dependencies]
+slint-build = "1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

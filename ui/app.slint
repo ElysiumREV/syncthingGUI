@@ -1,0 +1,761 @@
+import { ScrollView, LineEdit, CheckBox } from "std-widgets.slint";
+
+export struct FolderItem {
+    id: string,
+    label: string,
+    path: string,
+    folder-type: string,
+    paused: bool,
+    state-label: string,
+    // 0 = ok (green), 1 = active (blue), 2 = paused/neutral (amber), 3 = error (red)
+    state-tone: int,
+    progress: float,
+    stats-text: string,
+    need-text: string,
+    error-message: string,
+}
+
+export struct DeviceItem {
+    id: string,
+    short-id: string,
+    name: string,
+    paused: bool,
+    connected: bool,
+    status-label: string,
+    // 0 = connected (green), 2 = disconnected/paused (gray/amber)
+    status-tone: int,
+    detail-text: string,
+    traffic-text: string,
+}
+
+global Theme {
+    out property <color> bg: #111318;
+    out property <color> surface: #181b23;
+    out property <color> surface-alt: #1f2430;
+    out property <color> hover: #272d3d;
+    out property <color> border: #2a3142;
+    out property <color> text: #edf0f7;
+    out property <color> text-secondary: #9aa3b5;
+    out property <color> text-muted: #6c7589;
+    out property <color> accent: #5b8cff;
+    out property <color> accent-hover: #709bff;
+    out property <color> ok: #3dd68c;
+    out property <color> warn: #f0b44c;
+    out property <color> err: #f06464;
+}
+
+component ActionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: !enabled ? Theme.border : (primary ? Theme.accent : Theme.border);
+    background: !enabled
+        ? Theme.surface
+        : (touch.pressed
+            ? (primary ? #4a78e8 : #2f374a)
+            : (touch.has-hover
+                ? (primary ? Theme.accent-hover : Theme.hover)
+                : (primary ? Theme.accent : Theme.surface-alt)));
+
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 11px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: !root.enabled ? Theme.text-muted : (root.primary ? #ffffff : Theme.text);
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+component TabButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 7px;
+    background: active ? Theme.surface-alt : (touch.has-hover ? #1c202b : transparent);
+    border-width: active ? 1px : 0px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.text : Theme.text-secondary;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component StatusBadge inherits Rectangle {
+    in property <string> label;
+    in property <int> tone: 2;
+
+    property <color> tone-color:
+        tone == 0 ? Theme.ok :
+        tone == 1 ? Theme.accent :
+        tone == 3 ? Theme.err : Theme.warn;
+
+    height: 22px;
+    border-radius: 11px;
+    background: tone == 0 ? #143225 : (tone == 1 ? #172747 : (tone == 3 ? #3a191c : #332917));
+    border-width: 1px;
+    border-color: tone == 0 ? #1f543d : (tone == 1 ? #27447d : (tone == 3 ? #66292f : #5c4824));
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 9px;
+        spacing: 6px;
+        alignment: center;
+
+        Rectangle {
+            width: 7px;
+            height: 7px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 4px;
+            background: root.tone-color;
+        }
+
+        Text {
+            text: root.label;
+            color: root.tone-color;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component FolderCard inherits Rectangle {
+    in property <FolderItem> item;
+    callback open-folder(string);
+    callback rescan-folder(string);
+    callback toggle-pause(string, bool);
+
+    border-radius: 10px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 9px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: item.label;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Rectangle {
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        Text {
+                            text: item.folder-type;
+                            color: Theme.text-muted;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            StatusBadge {
+                label: item.state-label;
+                tone: item.state-tone;
+            }
+        }
+
+        Text {
+            text: item.path;
+            color: Theme.text-secondary;
+            font-size: 12px;
+            overflow: elide;
+        }
+
+        if !item.paused && (item.state-tone == 1 || item.progress < 99.9) : VerticalLayout {
+            spacing: 4px;
+
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.surface-alt;
+
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    height: parent.height;
+                    width: parent.width * Math.clamp(item.progress / 100.0, 0.0, 1.0);
+                    border-radius: 3px;
+                    background: Theme.accent;
+                }
+            }
+
+            if item.need-text != "" : Text {
+                text: item.need-text;
+                color: Theme.accent;
+                font-size: 11px;
+            }
+        }
+
+        if item.error-message != "" : Rectangle {
+            border-radius: 6px;
+            background: #2f171a;
+            border-width: 1px;
+            border-color: #5e272d;
+
+            HorizontalLayout {
+                padding: 8px;
+                Text {
+                    text: item.error-message;
+                    color: Theme.err;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            Text {
+                text: item.stats-text;
+                color: Theme.text-muted;
+                font-size: 12px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+
+                ActionButton {
+                    label: "Abrir";
+                    clicked => { root.open-folder(item.path); }
+                }
+
+                ActionButton {
+                    label: "Escanear";
+                    enabled: !item.paused;
+                    clicked => { root.rescan-folder(item.id); }
+                }
+
+                ActionButton {
+                    label: item.paused ? "Retomar" : "Pausar";
+                    clicked => { root.toggle-pause(item.id, !item.paused); }
+                }
+            }
+        }
+    }
+}
+
+component DeviceCard inherits Rectangle {
+    in property <DeviceItem> item;
+    callback toggle-pause(string, bool);
+
+    border-radius: 10px;
+    background: Theme.surface;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: item.name;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: item.short-id;
+                    color: Theme.text-muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+
+            StatusBadge {
+                label: item.status-label;
+                tone: item.status-tone;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: space-between;
+
+            VerticalLayout {
+                spacing: 3px;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: item.detail-text;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: item.traffic-text;
+                    color: Theme.text-muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+
+            ActionButton {
+                label: item.paused ? "Retomar" : "Pausar";
+                y: (parent.height - self.height) / 2;
+                clicked => { root.toggle-pause(item.id, !item.paused); }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Syncthing GUI";
+    min-width: 680px;
+    min-height: 460px;
+    preferred-width: 820px;
+    preferred-height: 580px;
+    background: Theme.bg;
+
+    in property <bool> connected: false;
+    in property <string> version-text: "";
+    in property <string> local-id-text: "";
+    in property <string> uptime-text: "";
+    in property <string> down-rate-text: "0 B/s";
+    in property <string> up-rate-text: "0 B/s";
+    in property <string> total-traffic-text: "";
+    in property <string> banner-error: "";
+    in property <string> notice-text: "";
+    in property <[FolderItem]> folders: [];
+    in property <[DeviceItem]> devices: [];
+    in property <int> connected-devices-count: 0;
+
+    in-out property <int> active-tab: 0;
+    in-out property <string> settings-url: "http://127.0.0.1:8384";
+    in-out property <string> settings-api-key: "";
+    in-out property <string> settings-poll-secs: "2";
+    in-out property <bool> settings-ignore-tls: true;
+
+    callback refresh-clicked();
+    callback rescan-all-clicked();
+    callback open-web-ui-clicked();
+    callback open-folder-clicked(string);
+    callback rescan-folder-clicked(string);
+    callback toggle-folder-pause-clicked(string, bool);
+    callback toggle-device-pause-clicked(string, bool);
+    callback auto-detect-clicked();
+    callback save-settings-clicked();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+
+        // Top Header
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 10px;
+
+                Text {
+                    text: "Syncthing";
+                    color: Theme.text;
+                    font-size: 19px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                StatusBadge {
+                    y: (parent.height - self.height) / 2;
+                    label: root.connected
+                        ? (root.version-text != "" ? "Conectado · " + root.version-text : "Conectado")
+                        : "Desconectado";
+                    tone: root.connected ? 0 : 3;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+
+                Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 10px;
+                        alignment: center;
+
+                        Text {
+                            text: "↓ " + root.down-rate-text;
+                            color: Theme.ok;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            text: "↑ " + root.up-rate-text;
+                            color: Theme.accent;
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                ActionButton {
+                    label: "Escanear tudo";
+                    enabled: root.connected;
+                    clicked => { root.rescan-all-clicked(); }
+                }
+
+                ActionButton {
+                    label: "Web UI";
+                    clicked => { root.open-web-ui-clicked(); }
+                }
+
+                ActionButton {
+                    label: "Atualizar";
+                    clicked => { root.refresh-clicked(); }
+                }
+            }
+        }
+
+        // Tabs
+        HorizontalLayout {
+            spacing: 6px;
+
+            TabButton {
+                label: "Pastas (" + root.folders.length + ")";
+                active: root.active-tab == 0;
+                clicked => { root.active-tab = 0; }
+            }
+
+            TabButton {
+                label: "Dispositivos (" + root.connected-devices-count + "/" + root.devices.length + ")";
+                active: root.active-tab == 1;
+                clicked => { root.active-tab = 1; }
+            }
+
+            TabButton {
+                label: "Conexão";
+                active: root.active-tab == 2;
+                clicked => { root.active-tab = 2; }
+            }
+        }
+
+        // Error Banner
+        if root.banner-error != "" : Rectangle {
+            border-radius: 8px;
+            background: #2e1619;
+            border-width: 1px;
+            border-color: #61272e;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 10px;
+                alignment: space-between;
+
+                Text {
+                    text: root.banner-error;
+                    color: Theme.err;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                if root.active-tab != 2 : ActionButton {
+                    label: "Configurar";
+                    clicked => { root.active-tab = 2; }
+                }
+            }
+        }
+
+        // Info Notice
+        if root.notice-text != "" : Rectangle {
+            border-radius: 8px;
+            background: #15243d;
+            border-width: 1px;
+            border-color: #274473;
+
+            HorizontalLayout {
+                padding: 9px;
+                Text {
+                    text: root.notice-text;
+                    color: #9ec0ff;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // Main Content
+        if root.active-tab == 0 : ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                padding-right: 6px;
+
+                if root.folders.length == 0 : Rectangle {
+                    height: 120px;
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        Text {
+                            text: root.connected
+                                ? "Nenhuma pasta configurada no Syncthing."
+                                : "Aguardando conexão com o Syncthing...";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: "Verifique se o serviço syncthing está ativo ou ajuste a aba Conexão.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                for folder in root.folders : FolderCard {
+                    item: folder;
+                    open-folder(p) => { root.open-folder-clicked(p); }
+                    rescan-folder(id) => { root.rescan-folder-clicked(id); }
+                    toggle-pause(id, paused) => { root.toggle-folder-pause-clicked(id, paused); }
+                }
+            }
+        }
+
+        if root.active-tab == 1 : ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                padding-right: 6px;
+
+                if root.devices.length == 0 : Rectangle {
+                    height: 120px;
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: root.connected
+                                ? "Nenhum dispositivo remoto configurado."
+                                : "Aguardando conexão com o Syncthing...";
+                            color: Theme.text-secondary;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+
+                for dev in root.devices : DeviceCard {
+                    item: dev;
+                    toggle-pause(id, paused) => { root.toggle-device-pause-clicked(id, paused); }
+                }
+            }
+        }
+
+        if root.active-tab == 2 : ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                alignment: start;
+                spacing: 12px;
+                padding-right: 6px;
+
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "Conexão com a API do Syncthing";
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 600;
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "URL da GUI / API";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+                            LineEdit {
+                                text <=> root.settings-url;
+                                placeholder-text: "http://127.0.0.1:8384";
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "API Key";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+                            LineEdit {
+                                text <=> root.settings-api-key;
+                                placeholder-text: "Chave encontrada no config.xml ou na Web UI do Syncthing";
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 16px;
+
+                            VerticalLayout {
+                                spacing: 5px;
+                                width: 170px;
+                                Text {
+                                    text: "Atualização (segundos)";
+                                    color: Theme.text-secondary;
+                                    font-size: 12px;
+                                }
+                                LineEdit {
+                                    text <=> root.settings-poll-secs;
+                                    placeholder-text: "2";
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: end;
+                                padding-bottom: 4px;
+
+                                CheckBox {
+                                    text: "Aceitar certificado HTTPS autoassinado";
+                                    checked <=> root.settings-ignore-tls;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ActionButton {
+                                label: "Salvar e Conectar";
+                                primary: true;
+                                clicked => { root.save-settings-clicked(); }
+                            }
+
+                            ActionButton {
+                                label: "Detectar do config.xml";
+                                clicked => { root.auto-detect-clicked(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Footer
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: space-between;
+
+            Text {
+                text: root.local-id-text != ""
+                    ? "ID local: " + root.local-id-text + (root.uptime-text != "" ? "  ·  Uptime: " + root.uptime-text : "")
+                    : "Syncthing GUI · Rust + Slint";
+                color: Theme.text-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+
+            Text {
+                text: root.total-traffic-text;
+                color: Theme.text-muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
