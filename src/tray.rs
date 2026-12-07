@@ -222,6 +222,10 @@ impl TrayController {
         if let Some(ctrl) = &self.inner {
             ctrl.shutdown();
         }
+        #[cfg(target_os = "windows")]
+        if let Some(ctrl) = &self.inner {
+            ctrl.shutdown();
+        }
     }
 }
 
@@ -389,12 +393,16 @@ mod linux {
 #[cfg(target_os = "windows")]
 mod windows {
     use super::{render_tray_icon_rgba, ActionCallback, TrayAction, TrayState};
+    use std::cell::RefCell;
     use std::sync::Mutex;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+    thread_local! {
+        static WIN_TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+    }
+
     pub struct WindowsTrayController {
-        tray: Mutex<TrayIcon>,
         last_state: Mutex<TrayState>,
     }
 
@@ -431,6 +439,10 @@ mod windows {
                 .build()
                 .ok()?;
 
+            WIN_TRAY.with(|cell| {
+                *cell.borrow_mut() = Some(tray);
+            });
+
             let cb_menu = on_action.clone();
             std::thread::spawn(move || {
                 while let Ok(event) = MenuEvent::receiver().recv() {
@@ -463,7 +475,6 @@ mod windows {
             });
 
             Some(Self {
-                tray: Mutex::new(tray),
                 last_state: Mutex::new(initial),
             })
         }
@@ -475,13 +486,23 @@ mod windows {
                 }
                 *guard = state.clone();
             }
-            if let Ok(tray) = self.tray.lock() {
-                let _ = tray.set_tooltip(Some(&state.summary));
-                let rgba = render_tray_icon_rgba(state.status);
-                if let Ok(icon) = Icon::from_rgba(rgba, 32, 32) {
-                    let _ = tray.set_icon(Some(icon));
-                }
-            }
+            let _ = slint::invoke_from_event_loop(move || {
+                WIN_TRAY.with(|cell| {
+                    if let Some(tray) = cell.borrow().as_ref() {
+                        let _ = tray.set_tooltip(Some(&state.summary));
+                        let rgba = render_tray_icon_rgba(state.status);
+                        if let Ok(icon) = Icon::from_rgba(rgba, 32, 32) {
+                            let _ = tray.set_icon(Some(icon));
+                        }
+                    }
+                });
+            });
+        }
+
+        pub fn shutdown(&self) {
+            WIN_TRAY.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         }
     }
 }

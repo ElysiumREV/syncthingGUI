@@ -2,7 +2,7 @@
 
 Interface gráfica leve e multiplataforma (Linux/Wayland e Windows) para o [Syncthing](https://syncthing.net/), feita em **Rust** + **Slint** (`renderer-software`).
 
-## Funcionalidades (v0.1.0)
+## Funcionalidades (v0.1.0-alpha.1)
 
 - Auto-detecção de URL, TLS e `API Key` a partir do `config.xml` do Syncthing.
 - Monitoramento de pastas com status, progresso de sincronização, contagem de arquivos e ações rápidas (*Abrir*, *Escanear*, *Pausar/Retomar*).
@@ -30,3 +30,8 @@ Para rodar os testes unitários:
 ```bash
 cargo test
 ```
+
+## Licença
+
+Distribuído sob a licença **GNU GPL v3 ou posterior** — veja [LICENSE](LICENSE).
+
