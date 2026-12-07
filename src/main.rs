@@ -6,7 +6,10 @@ mod service;
 mod syncthing;
 mod worker;
 
-use config::{expand_tilde, load_settings, normalize_base_url, AppSettings, CloseBehavior};
+use config::{
+    default_sync_folder_path, expand_tilde, load_settings, normalize_base_url, AppSettings,
+    CloseBehavior,
+};
 use slint::{CloseRequestResponse, ComponentHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -16,13 +19,15 @@ slint::include_modules!();
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    let (initial_settings, initial_notice) = load_settings();
+    let (initial_settings, initial_notice, should_show_wizard) = load_settings();
 
     ui.set_settings_url(initial_settings.base_url.clone().into());
     ui.set_settings_api_key(initial_settings.api_key.clone().into());
     ui.set_settings_poll_secs(initial_settings.poll_interval_secs.to_string().into());
     ui.set_settings_ignore_tls(initial_settings.ignore_tls_errors);
     ui.set_settings_close_behavior(initial_settings.close_behavior.to_index());
+    ui.set_new_folder_path(default_sync_folder_path().into());
+    ui.set_show_setup_wizard(should_show_wizard);
 
     let allow_close = Arc::new(AtomicBool::new(false));
     let (tx, worker_handle) = spawn_worker(
@@ -167,6 +172,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     poll_interval_secs: poll_secs,
                     ignore_tls_errors: ui.get_settings_ignore_tls(),
                     close_behavior: CloseBehavior::from_index(ui.get_settings_close_behavior()),
+                    setup_completed: true,
                 };
                 let _ = tx.send(WorkerCommand::UpdateSettings(new_settings));
             }
@@ -207,6 +213,111 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = tx.send(WorkerCommand::SaveCloseBehavior(CloseBehavior::from_index(
                 idx,
             )));
+        });
+    }
+
+    // Setup wizard callbacks
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_open_wizard_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_wizard_step(0);
+                ui.set_wizard_info("".into());
+                ui.set_wizard_error("".into());
+                ui.set_show_setup_wizard(true);
+            }
+            let _ = tx.send(WorkerCommand::CheckEnvironment);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_wizard_check_env_clicked(move || {
+            let _ = tx.send(WorkerCommand::CheckEnvironment);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_wizard_auto_setup_clicked(move || {
+            let enable_autostart = ui_weak
+                .upgrade()
+                .map(|ui| ui.get_wizard_enable_autostart())
+                .unwrap_or(true);
+            let _ = tx.send(WorkerCommand::RunInitialSetup { enable_autostart });
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_wizard_rename_device_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let name = ui.get_wizard_device_name().to_string();
+                let _ = tx.send(WorkerCommand::RenameLocalDevice(name));
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_folder_submitted(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = tx.send(WorkerCommand::AddFolder {
+                    label: ui.get_new_folder_label().to_string(),
+                    path: ui.get_new_folder_path().to_string(),
+                    folder_type_idx: ui.get_new_folder_type(),
+                    share_with_all: ui.get_new_folder_share_all(),
+                });
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_add_device_submitted(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let _ = tx.send(WorkerCommand::AddDevice {
+                    device_id: ui.get_new_device_id().to_string(),
+                    name: ui.get_new_device_name().to_string(),
+                    share_existing_folders: ui.get_new_device_share_folders(),
+                });
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_copy_local_id_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let full_id = ui.get_full_local_id_text().to_string();
+                if full_id.is_empty() {
+                    return;
+                }
+                match service::copy_to_clipboard(&full_id) {
+                    Ok(()) => {
+                        let msg = "ID deste dispositivo copiado para a área de transferência!";
+                        ui.set_notice_text(msg.into());
+                        ui.set_wizard_info(msg.into());
+                        ui.set_wizard_error("".into());
+                    }
+                    Err(err) => {
+                        ui.set_wizard_error(err.clone().into());
+                        ui.set_banner_error(err.into());
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_wizard_finish_clicked(move || {
+            let _ = tx.send(WorkerCommand::CompleteSetup);
         });
     }
 

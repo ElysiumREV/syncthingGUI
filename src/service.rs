@@ -1,3 +1,6 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServiceStatus {
     pub available: bool,
@@ -5,6 +8,15 @@ pub struct ServiceStatus {
     pub active_state: String,
     pub enabled: bool,
     pub unit_file_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnvironmentCheck {
+    pub binary_installed: bool,
+    pub binary_version: String,
+    pub config_exists: bool,
+    pub config_path: String,
+    pub service: ServiceStatus,
 }
 
 impl ServiceStatus {
@@ -21,6 +33,217 @@ impl ServiceStatus {
             "inactive" => "Parado",
             _ => "Desconhecido",
         }
+    }
+}
+
+pub fn syncthing_binary_candidates() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut list = vec!["syncthing".to_string()];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            list.push(format!("{local}\\Programs\\Syncthing\\syncthing.exe"));
+            list.push(format!("{local}\\Syncthing\\syncthing.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            list.push(format!("{pf}\\Syncthing\\syncthing.exe"));
+        }
+        list
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        vec![
+            "syncthing".to_string(),
+            "/usr/bin/syncthing".to_string(),
+            "/usr/local/bin/syncthing".to_string(),
+        ]
+    }
+}
+
+pub fn find_syncthing_binary() -> Option<(String, String)> {
+    for candidate in syncthing_binary_candidates() {
+        let mut cmd = Command::new(&candidate);
+        cmd.arg("--version");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let first_line = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let short_ver = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or(&first_line)
+                    .to_string();
+                return Some((candidate, short_ver));
+            }
+        }
+    }
+    None
+}
+
+pub fn check_environment() -> EnvironmentCheck {
+    let (binary_installed, binary_version) = match find_syncthing_binary() {
+        Some((_, ver)) => (true, ver),
+        None => (false, String::new()),
+    };
+
+    let (config_exists, config_path) = match crate::config::discover_syncthing_config() {
+        Some(cfg) => (true, cfg.source_path.display().to_string()),
+        None => (false, String::new()),
+    };
+
+    let service = query_status();
+
+    EnvironmentCheck {
+        binary_installed,
+        binary_version,
+        config_exists,
+        config_path,
+        service,
+    }
+}
+
+pub fn install_hint_text() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "Instale no Arch/CachyOS com: sudo pacman -S syncthing"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Instale no Windows com: winget install Syncthing.Syncthing"
+    }
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+    {
+        "Instale o Syncthing pelo gerenciador de pacotes do sistema ou em syncthing.net"
+    }
+}
+
+pub fn generate_initial_config() -> Result<(), String> {
+    let Some((bin, _)) = find_syncthing_binary() else {
+        return Err(format!(
+            "Binário 'syncthing' não encontrado. {}",
+            install_hint_text()
+        ));
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.arg("generate");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Falha ao executar 'syncthing generate': {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err("Falha ao inicializar a configuração do Syncthing.".to_string())
+        } else {
+            Err(format!("syncthing generate: {stderr}"))
+        }
+    }
+}
+
+pub fn start_syncthing_daemon() -> Result<(), String> {
+    let status = query_status();
+    if status.available {
+        return start_service();
+    }
+
+    let Some((bin, _)) = find_syncthing_binary() else {
+        return Err(format!(
+            "Binário 'syncthing' não encontrado. {}",
+            install_hint_text()
+        ));
+    };
+
+    let mut cmd = Command::new(&bin);
+    cmd.args(["serve", "--no-browser"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Falha ao iniciar o processo syncthing: {e}"))?;
+    Ok(())
+}
+
+pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let tools: &[(&str, &[&str])] = &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ];
+        for (bin, args) in tools {
+            if let Ok(mut child) = Command::new(bin)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if let Ok(status) = child.wait() {
+                    if status.success() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err("Instale 'wl-clipboard' (wl-copy) ou copie manualmente do campo.".to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut child = Command::new("clip")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Falha ao copiar para a área de transferência: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        child
+            .wait()
+            .map_err(|e| format!("Falha ao copiar para a área de transferência: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
+    {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Falha ao copiar: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+        Ok(())
     }
 }
 

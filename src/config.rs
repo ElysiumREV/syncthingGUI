@@ -38,6 +38,8 @@ pub struct AppSettings {
     pub ignore_tls_errors: bool,
     #[serde(default)]
     pub close_behavior: CloseBehavior,
+    #[serde(default)]
+    pub setup_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -48,6 +50,7 @@ impl Default for AppSettings {
             poll_interval_secs: 2,
             ignore_tls_errors: true,
             close_behavior: CloseBehavior::Ask,
+            setup_completed: false,
         }
     }
 }
@@ -64,13 +67,14 @@ pub fn settings_file_path() -> Option<PathBuf> {
     ProjectDirs::from("", "", "syncthing-gui").map(|dirs| dirs.config_dir().join("settings.json"))
 }
 
-pub fn load_settings() -> (AppSettings, Option<String>) {
+pub fn load_settings() -> (AppSettings, Option<String>, bool) {
     if let Some(path) = settings_file_path() {
         if let Ok(content) = fs::read_to_string(&path) {
             if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&content) {
                 settings.base_url = normalize_base_url(&settings.base_url);
                 settings.poll_interval_secs = settings.poll_interval_secs.clamp(1, 60);
-                return (settings, None);
+                let should_show_wizard = !settings.setup_completed && settings.api_key.trim().is_empty();
+                return (settings, None, should_show_wizard);
             }
         }
     }
@@ -80,6 +84,7 @@ pub fn load_settings() -> (AppSettings, Option<String>) {
             "Configuração detectada em {}",
             discovered.source_path.display()
         );
+        let has_key = !discovered.api_key.trim().is_empty();
         return (
             AppSettings {
                 base_url: discovered.base_url,
@@ -87,12 +92,22 @@ pub fn load_settings() -> (AppSettings, Option<String>) {
                 poll_interval_secs: 2,
                 ignore_tls_errors: true,
                 close_behavior: CloseBehavior::Ask,
+                setup_completed: has_key,
             },
             Some(info),
+            !has_key,
         );
     }
 
-    (AppSettings::default(), None)
+    // No settings.json AND no config.xml found: first-time setup!
+    (AppSettings::default(), None, true)
+}
+
+pub fn default_sync_folder_path() -> String {
+    if let Some(base) = BaseDirs::new() {
+        return base.home_dir().join("Sync").to_string_lossy().to_string();
+    }
+    "~/Sync".to_string()
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<(), String> {

@@ -2,8 +2,8 @@ use crate::config::{
     discover_syncthing_config, normalize_base_url, save_settings, AppSettings, CloseBehavior,
 };
 use crate::format::{format_bytes, format_rate, format_uptime, short_device_id};
-use crate::service::{self, ServiceStatus};
-use crate::syncthing::{RateSample, SyncthingClient, SyncthingSnapshot};
+use crate::service::{self, EnvironmentCheck, ServiceStatus};
+use crate::syncthing::{folder_type_from_index, RateSample, SyncthingClient, SyncthingSnapshot};
 use crate::{AppWindow, DeviceItem, FolderItem};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use std::rc::Rc;
@@ -27,6 +27,21 @@ pub enum WorkerCommand {
     RestartService,
     SetAutostart(bool),
     SaveCloseBehavior(CloseBehavior),
+    CheckEnvironment,
+    RunInitialSetup { enable_autostart: bool },
+    RenameLocalDevice(String),
+    AddFolder {
+        label: String,
+        path: String,
+        folder_type_idx: i32,
+        share_with_all: bool,
+    },
+    AddDevice {
+        device_id: String,
+        name: String,
+        share_existing_folders: bool,
+    },
+    CompleteSetup,
     StopSyncthingAndExit,
     Shutdown,
 }
@@ -60,7 +75,8 @@ fn worker_loop(
         push_notice(&ui_weak, notice);
     }
 
-    // Initial fetch immediately on startup
+    // Initial environment check & fetch immediately on startup
+    push_env_check(&ui_weak, service::check_environment());
     poll_once(&ui_weak, &client, &mut prev_sample);
 
     loop {
@@ -119,6 +135,7 @@ fn worker_loop(
                 WorkerCommand::UpdateSettings(mut new_settings) => {
                     new_settings.base_url = normalize_base_url(&new_settings.base_url);
                     new_settings.poll_interval_secs = new_settings.poll_interval_secs.clamp(1, 60);
+                    new_settings.setup_completed = settings.setup_completed;
                     settings = new_settings;
                     client = SyncthingClient::new(&settings);
                     prev_sample = None;
@@ -154,14 +171,24 @@ fn worker_loop(
                 }
                 WorkerCommand::StartService => {
                     set_service_busy(&ui_weak, true);
-                    match service::start_service() {
+                    match service::start_syncthing_daemon() {
                         Ok(()) => {
                             push_notice(
                                 &ui_weak,
-                                "Serviço syncthing iniciado via systemd. Conectando...".to_string(),
+                                "Syncthing iniciado. Conectando...".to_string(),
                             );
                             push_service_status(&ui_weak, service::query_status());
                             thread::sleep(Duration::from_millis(800));
+                            // Re-discover config.xml in case this was the very first start
+                            if settings.api_key.trim().is_empty() {
+                                if let Some(discovered) = discover_syncthing_config() {
+                                    settings.base_url = discovered.base_url;
+                                    settings.api_key = discovered.api_key;
+                                    client = SyncthingClient::new(&settings);
+                                    let _ = save_settings(&settings);
+                                    sync_settings_to_ui(&ui_weak, &settings);
+                                }
+                            }
                             poll_once(&ui_weak, &client, &mut prev_sample);
                         }
                         Err(err) => {
@@ -230,6 +257,96 @@ fn worker_loop(
                     let _ = save_settings(&settings);
                     sync_settings_to_ui(&ui_weak, &settings);
                 }
+                WorkerCommand::CheckEnvironment => {
+                    push_env_check(&ui_weak, service::check_environment());
+                    poll_once(&ui_weak, &client, &mut prev_sample);
+                }
+                WorkerCommand::RunInitialSetup { enable_autostart } => {
+                    run_initial_setup(
+                        &ui_weak,
+                        &mut settings,
+                        &mut client,
+                        &mut prev_sample,
+                        enable_autostart,
+                    );
+                }
+                WorkerCommand::RenameLocalDevice(new_name) => {
+                    set_wizard_feedback(&ui_weak, String::new(), String::new());
+                    match client.rename_local_device(&new_name) {
+                        Ok(()) => {
+                            let msg = format!("Nome deste dispositivo atualizado para \"{new_name}\".");
+                            set_wizard_feedback(&ui_weak, msg.clone(), String::new());
+                            push_notice(&ui_weak, msg);
+                            poll_once(&ui_weak, &client, &mut prev_sample);
+                        }
+                        Err(err) => {
+                            set_wizard_feedback(&ui_weak, String::new(), err.clone());
+                            push_error(&ui_weak, err);
+                        }
+                    }
+                }
+                WorkerCommand::AddFolder {
+                    label,
+                    path,
+                    folder_type_idx,
+                    share_with_all,
+                } => {
+                    set_wizard_feedback(&ui_weak, String::new(), String::new());
+                    let ftype = folder_type_from_index(folder_type_idx);
+                    match client.add_folder(&label, &path, ftype, share_with_all) {
+                        Ok(folder_id) => {
+                            let msg = format!("Pasta \"{label}\" ({folder_id}) adicionada!");
+                            set_wizard_feedback(&ui_weak, msg.clone(), String::new());
+                            push_notice(&ui_weak, msg);
+                            let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                                ui.set_new_folder_label("".into());
+                                ui.set_show_add_folder(false);
+                            });
+                            poll_once(&ui_weak, &client, &mut prev_sample);
+                        }
+                        Err(err) => {
+                            set_wizard_feedback(&ui_weak, String::new(), err.clone());
+                            push_error(&ui_weak, err);
+                        }
+                    }
+                }
+                WorkerCommand::AddDevice {
+                    device_id,
+                    name,
+                    share_existing_folders,
+                } => {
+                    set_wizard_feedback(&ui_weak, String::new(), String::new());
+                    match client.add_device(&device_id, &name, share_existing_folders) {
+                        Ok(()) => {
+                            let display = if name.trim().is_empty() {
+                                short_device_id(&device_id)
+                            } else {
+                                name.trim().to_string()
+                            };
+                            let msg = format!("Dispositivo \"{display}\" adicionado!");
+                            set_wizard_feedback(&ui_weak, msg.clone(), String::new());
+                            push_notice(&ui_weak, msg);
+                            let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                                ui.set_new_device_id("".into());
+                                ui.set_new_device_name("".into());
+                                ui.set_show_add_device(false);
+                            });
+                            poll_once(&ui_weak, &client, &mut prev_sample);
+                        }
+                        Err(err) => {
+                            set_wizard_feedback(&ui_weak, String::new(), err.clone());
+                            push_error(&ui_weak, err);
+                        }
+                    }
+                }
+                WorkerCommand::CompleteSetup => {
+                    settings.setup_completed = true;
+                    let _ = save_settings(&settings);
+                    let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                        ui.set_show_setup_wizard(false);
+                    });
+                    poll_once(&ui_weak, &client, &mut prev_sample);
+                }
                 WorkerCommand::StopSyncthingAndExit => {
                     let svc = service::query_status();
                     if svc.available && svc.active {
@@ -251,6 +368,133 @@ fn worker_loop(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+}
+
+fn run_initial_setup(
+    ui_weak: &Weak<AppWindow>,
+    settings: &mut AppSettings,
+    client: &mut SyncthingClient,
+    prev_sample: &mut Option<RateSample>,
+    enable_autostart: bool,
+) {
+    set_wizard_busy(ui_weak, true);
+    set_wizard_feedback(ui_weak, "Verificando instalação do Syncthing...".to_string(), String::new());
+
+    let mut env = service::check_environment();
+    push_env_check(ui_weak, env.clone());
+
+    if !env.binary_installed {
+        set_wizard_feedback(
+            ui_weak,
+            String::new(),
+            format!("Syncthing não encontrado. {}", service::install_hint_text()),
+        );
+        set_wizard_busy(ui_weak, false);
+        return;
+    }
+
+    // 1. Ensure initial config.xml exists
+    if !env.config_exists {
+        set_wizard_feedback(
+            ui_weak,
+            "Gerando config.xml, certificado e API Key (syncthing generate)...".to_string(),
+            String::new(),
+        );
+        if let Err(err) = service::generate_initial_config() {
+            set_wizard_feedback(ui_weak, String::new(), err);
+            set_wizard_busy(ui_weak, false);
+            return;
+        }
+    }
+
+    // 2. Load API key and URL from config.xml
+    if let Some(discovered) = discover_syncthing_config() {
+        settings.base_url = discovered.base_url;
+        settings.api_key = discovered.api_key;
+        *client = SyncthingClient::new(settings);
+        let _ = save_settings(settings);
+        sync_settings_to_ui(ui_weak, settings);
+    }
+
+    // 3. Enable autostart if requested and systemd is available
+    env = service::check_environment();
+    if env.service.available && enable_autostart && !env.service.enabled {
+        set_wizard_feedback(
+            ui_weak,
+            "Habilitando inicialização automática no systemd --user...".to_string(),
+            String::new(),
+        );
+        if let Err(err) = service::set_autostart(true) {
+            set_wizard_feedback(ui_weak, String::new(), err);
+            set_wizard_busy(ui_weak, false);
+            return;
+        }
+    }
+
+    // 4. Start Syncthing daemon if not already running/reachable
+    let already_connected = client.fetch_snapshot(None).is_ok();
+    if !already_connected {
+        set_wizard_feedback(
+            ui_weak,
+            if env.service.available {
+                "Iniciando syncthing.service via systemd --user...".to_string()
+            } else {
+                "Iniciando o serviço do Syncthing em segundo plano...".to_string()
+            },
+            String::new(),
+        );
+        if let Err(err) = service::start_syncthing_daemon() {
+            set_wizard_feedback(ui_weak, String::new(), err);
+            set_wizard_busy(ui_weak, false);
+            return;
+        }
+    }
+
+    // 5. Wait for API to respond (up to ~4 seconds)
+    let mut connected_ok = false;
+    for attempt in 0..8 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(500));
+        }
+        if settings.api_key.trim().is_empty() {
+            if let Some(discovered) = discover_syncthing_config() {
+                settings.base_url = discovered.base_url;
+                settings.api_key = discovered.api_key;
+                *client = SyncthingClient::new(settings);
+                let _ = save_settings(settings);
+                sync_settings_to_ui(ui_weak, settings);
+            }
+        }
+        if let Ok((snapshot, sample)) = client.fetch_snapshot(prev_sample.as_ref()) {
+            *prev_sample = Some(sample);
+            apply_snapshot(ui_weak, snapshot);
+            connected_ok = true;
+            break;
+        }
+    }
+
+    push_env_check(ui_weak, service::check_environment());
+
+    if connected_ok {
+        set_wizard_feedback(
+            ui_weak,
+            "Syncthing inicializado e conectado com sucesso!".to_string(),
+            String::new(),
+        );
+        let _ = ui_weak.upgrade_in_event_loop(|ui| {
+            if ui.get_wizard_step() == 0 {
+                ui.set_wizard_step(1);
+            }
+        });
+    } else {
+        set_wizard_feedback(
+            ui_weak,
+            String::new(),
+            "O serviço foi iniciado, mas a API ainda não respondeu. Tente clicar em Verificar novamente em alguns segundos.".to_string(),
+        );
+    }
+
+    set_wizard_busy(ui_weak, false);
 }
 
 fn poll_once(
@@ -278,6 +522,24 @@ fn poll_once(
     }
 }
 
+fn push_env_check(ui_weak: &Weak<AppWindow>, env: EnvironmentCheck) {
+    let binary_ok = env.binary_installed;
+    let binary_ver = env.binary_version;
+    let config_ok = env.config_exists;
+    let config_path = env.config_path;
+    let hint = service::install_hint_text().to_string();
+
+    push_service_status(ui_weak, env.service);
+
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_env_binary_ok(binary_ok);
+        ui.set_env_binary_version(binary_ver.into());
+        ui.set_env_config_ok(config_ok);
+        ui.set_env_config_path(config_path.into());
+        ui.set_env_install_hint(hint.into());
+    });
+}
+
 fn push_service_status(ui_weak: &Weak<AppWindow>, status: ServiceStatus) {
     let available = status.available;
     let active = status.active;
@@ -298,10 +560,25 @@ fn set_service_busy(ui_weak: &Weak<AppWindow>, busy: bool) {
     });
 }
 
+fn set_wizard_busy(ui_weak: &Weak<AppWindow>, busy: bool) {
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_wizard_busy(busy);
+    });
+}
+
+fn set_wizard_feedback(ui_weak: &Weak<AppWindow>, info: String, error: String) {
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_wizard_info(info.into());
+        ui.set_wizard_error(error.into());
+    });
+}
+
 fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
     let connected_devices = snapshot.devices.iter().filter(|d| d.connected).count() as i32;
     let version = snapshot.version;
-    let local_id = short_device_id(&snapshot.my_id);
+    let full_id = snapshot.my_id;
+    let local_id = short_device_id(&full_id);
+    let my_device_name = snapshot.my_device_name;
     let uptime = format_uptime(snapshot.uptime_secs);
     let down_rate = format_rate(snapshot.down_rate_bps);
     let up_rate = format_rate(snapshot.up_rate_bps);
@@ -417,6 +694,10 @@ fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
         ui.set_connected(true);
         ui.set_version_text(version.into());
         ui.set_local_id_text(local_id.into());
+        ui.set_full_local_id_text(full_id.into());
+        if ui.get_wizard_device_name().is_empty() && !my_device_name.is_empty() {
+            ui.set_wizard_device_name(my_device_name.into());
+        }
         ui.set_uptime_text(uptime.into());
         ui.set_down_rate_text(down_rate.into());
         ui.set_up_rate_text(up_rate.into());

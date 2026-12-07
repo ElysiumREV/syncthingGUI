@@ -123,11 +123,12 @@ component TabButton inherits Rectangle {
 component ChoiceChip inherits Rectangle {
     in property <string> label;
     in property <bool> selected: false;
+    in property <bool> enabled: true;
     callback clicked();
 
     height: 30px;
     border-radius: 6px;
-    background: selected ? #1a2d52 : (touch.has-hover ? Theme.hover : Theme.surface-alt);
+    background: selected ? #1a2d52 : (touch.has-hover && enabled ? Theme.hover : Theme.surface-alt);
     border-width: 1px;
     border-color: selected ? Theme.accent : Theme.border;
 
@@ -137,7 +138,7 @@ component ChoiceChip inherits Rectangle {
         alignment: center;
         Text {
             text: root.label;
-            color: root.selected ? #dbe7ff : Theme.text-secondary;
+            color: !root.enabled ? Theme.text-muted : (root.selected ? #dbe7ff : Theme.text-secondary);
             font-size: 12px;
             font-weight: root.selected ? 600 : 500;
             vertical-alignment: center;
@@ -145,7 +146,8 @@ component ChoiceChip inherits Rectangle {
     }
 
     touch := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
@@ -185,6 +187,50 @@ component StatusBadge inherits Rectangle {
             font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
+        }
+    }
+}
+
+component CheckRow inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> badge-label;
+    in property <int> badge-tone: 2;
+
+    border-radius: 8px;
+    background: Theme.surface-alt;
+    border-width: 1px;
+    border-color: Theme.border;
+
+    HorizontalLayout {
+        padding: 11px;
+        spacing: 12px;
+
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+            }
+
+            Text {
+                text: root.detail;
+                color: Theme.text-secondary;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            StatusBadge {
+                label: root.badge-label;
+                tone: root.badge-tone;
+            }
         }
     }
 }
@@ -400,10 +446,12 @@ component DeviceCard inherits Rectangle {
                 }
             }
 
-            ActionButton {
-                label: item.paused ? "Retomar" : "Pausar";
-                y: (parent.height - self.height) / 2;
-                clicked => { root.toggle-pause(item.id, !item.paused); }
+            VerticalLayout {
+                alignment: center;
+                ActionButton {
+                    label: item.paused ? "Retomar" : "Pausar";
+                    clicked => { root.toggle-pause(item.id, !item.paused); }
+                }
             }
         }
     }
@@ -413,13 +461,14 @@ export component AppWindow inherits Window {
     title: "Syncthing GUI";
     min-width: 700px;
     min-height: 480px;
-    preferred-width: 840px;
-    preferred-height: 600px;
+    preferred-width: 860px;
+    preferred-height: 620px;
     background: Theme.bg;
 
     in property <bool> connected: false;
     in property <string> version-text: "";
     in property <string> local-id-text: "";
+    in property <string> full-local-id-text: "";
     in property <string> uptime-text: "";
     in property <string> down-rate-text: "0 B/s";
     in property <string> up-rate-text: "0 B/s";
@@ -430,7 +479,12 @@ export component AppWindow inherits Window {
     in property <[DeviceItem]> devices: [];
     in property <int> connected-devices-count: 0;
 
-    // systemd --user service state
+    // Environment & systemd --user service state
+    in property <bool> env-binary-ok: false;
+    in property <string> env-binary-version: "";
+    in property <bool> env-config-ok: false;
+    in property <string> env-config-path: "";
+    in property <string> env-install-hint: "";
     in property <bool> service-available: false;
     in property <bool> service-active: false;
     in property <bool> service-enabled: false;
@@ -444,6 +498,28 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-ignore-tls: true;
     // 0 = Perguntar, 1 = Só fechar GUI, 2 = Fechar e desligar Syncthing
     in-out property <int> settings-close-behavior: 0;
+
+    // Quick-add forms (used both in tabs and Setup Wizard)
+    in-out property <bool> show-add-folder: false;
+    in-out property <string> new-folder-label: "";
+    in-out property <string> new-folder-path: "";
+    // 0 = sendreceive, 1 = sendonly, 2 = receiveonly
+    in-out property <int> new-folder-type: 0;
+    in-out property <bool> new-folder-share-all: true;
+
+    in-out property <bool> show-add-device: false;
+    in-out property <string> new-device-id: "";
+    in-out property <string> new-device-name: "";
+    in-out property <bool> new-device-share-folders: true;
+
+    // First-time setup wizard state
+    in-out property <bool> show-setup-wizard: false;
+    in-out property <int> wizard-step: 0;
+    in-out property <bool> wizard-busy: false;
+    in-out property <bool> wizard-enable-autostart: true;
+    in-out property <string> wizard-device-name: "";
+    in-out property <string> wizard-info: "";
+    in-out property <string> wizard-error: "";
 
     // Close confirmation modal state
     in-out property <bool> show-close-dialog: false;
@@ -465,6 +541,15 @@ export component AppWindow inherits Window {
     callback service-restart-clicked();
     callback service-autostart-toggled(bool);
     callback close-behavior-selected(int);
+
+    callback open-wizard-clicked();
+    callback wizard-check-env-clicked();
+    callback wizard-auto-setup-clicked();
+    callback wizard-rename-device-clicked();
+    callback add-folder-submitted();
+    callback add-device-submitted();
+    callback copy-local-id-clicked();
+    callback wizard-finish-clicked();
 
     callback close-gui-only-clicked();
     callback close-and-stop-clicked();
@@ -606,6 +691,12 @@ export component AppWindow inherits Window {
                             clicked => { root.service-start-clicked(); }
                         }
 
+                        if !root.connected && (!root.env-config-ok || !root.service-available) : ActionButton {
+                            label: "Assistente";
+                            primary: true;
+                            clicked => { root.open-wizard-clicked(); }
+                        }
+
                         if root.active-tab != 2 : ActionButton {
                             label: "Configurar";
                             clicked => { root.active-tab = 2; }
@@ -642,8 +733,118 @@ export component AppWindow inherits Window {
                 spacing: 10px;
                 padding-right: 6px;
 
+                if root.connected : HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: "Pastas sincronizadas";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    ActionButton {
+                        label: root.show-add-folder ? "Fechar formulário" : "+ Nova Pasta";
+                        primary: !root.show-add-folder;
+                        clicked => { root.show-add-folder = !root.show-add-folder; }
+                    }
+                }
+
+                if root.connected && root.show-add-folder : Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Adicionar nova pasta";
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 10px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Rótulo";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                }
+                                LineEdit {
+                                    text <=> root.new-folder-label;
+                                    placeholder-text: "Ex.: Documentos";
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 2;
+                                Text {
+                                    text: "Caminho local";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                }
+                                LineEdit {
+                                    text <=> root.new-folder-path;
+                                    placeholder-text: "~/Sync";
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+
+                            ChoiceChip {
+                                label: "Enviar e Receber";
+                                selected: root.new-folder-type == 0;
+                                clicked => { root.new-folder-type = 0; }
+                            }
+                            ChoiceChip {
+                                label: "Somente Enviar";
+                                selected: root.new-folder-type == 1;
+                                clicked => { root.new-folder-type = 1; }
+                            }
+                            ChoiceChip {
+                                label: "Somente Receber";
+                                selected: root.new-folder-type == 2;
+                                clicked => { root.new-folder-type = 2; }
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Compartilhar com os dispositivos já cadastrados";
+                            checked <=> root.new-folder-share-all;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            ActionButton {
+                                label: "Cancelar";
+                                clicked => { root.show-add-folder = false; }
+                            }
+                            ActionButton {
+                                label: "Criar Pasta";
+                                primary: true;
+                                clicked => { root.add-folder-submitted(); }
+                            }
+                        }
+                    }
+                }
+
                 if root.folders.length == 0 : Rectangle {
-                    height: 150px;
+                    height: 165px;
                     border-radius: 10px;
                     background: Theme.surface;
                     border-width: 1px;
@@ -664,24 +865,33 @@ export component AppWindow inherits Window {
                         }
 
                         Text {
-                            text: root.service-available && !root.service-active
-                                ? "Você pode iniciar o serviço de usuário diretamente pelo systemd."
-                                : "Verifique se o serviço syncthing está ativo ou ajuste a aba Serviço e Conexão.";
+                            text: root.connected
+                                ? "Clique em \"+ Nova Pasta\" acima para começar a sincronizar seus arquivos."
+                                : (root.service-available && !root.service-active
+                                    ? "Você pode iniciar o serviço de usuário diretamente pelo systemd ou abrir o Assistente de Configuração."
+                                    : "Abra o Assistente de Configuração para inicializar e conectar o Syncthing.");
                             color: Theme.text-muted;
                             font-size: 11px;
                             wrap: word-wrap;
                             horizontal-alignment: center;
                         }
 
-                        if !root.connected && root.service-available && !root.service-active : HorizontalLayout {
+                        if !root.connected : HorizontalLayout {
                             alignment: center;
+                            spacing: 8px;
                             padding-top: 4px;
 
-                            ActionButton {
+                            if root.service-available && !root.service-active : ActionButton {
                                 label: root.service-busy ? "Iniciando..." : "Iniciar Syncthing (systemd)";
                                 primary: true;
                                 enabled: !root.service-busy;
                                 clicked => { root.service-start-clicked(); }
+                            }
+
+                            ActionButton {
+                                label: "Assistente de Configuração";
+                                primary: !root.service-available;
+                                clicked => { root.open-wizard-clicked(); }
                             }
                         }
                     }
@@ -705,6 +915,101 @@ export component AppWindow inherits Window {
                 spacing: 10px;
                 padding-right: 6px;
 
+                if root.connected : HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.local-id-text != ""
+                            ? "Seu ID: " + root.local-id-text
+                            : "Dispositivos remotos";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        ActionButton {
+                            label: "Copiar meu ID";
+                            enabled: root.full-local-id-text != "";
+                            clicked => { root.copy-local-id-clicked(); }
+                        }
+
+                        ActionButton {
+                            label: root.show-add-device ? "Fechar formulário" : "+ Adicionar Dispositivo";
+                            primary: !root.show-add-device;
+                            clicked => { root.show-add-device = !root.show-add-device; }
+                        }
+                    }
+                }
+
+                if root.connected && root.show-add-device : Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.accent;
+
+                    VerticalLayout {
+                        padding: 14px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "Adicionar dispositivo remoto";
+                            color: Theme.text;
+                            font-size: 14px;
+                            font-weight: 600;
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "ID do Dispositivo (do outro PC ou celular)";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                            }
+                            LineEdit {
+                                text <=> root.new-device-id;
+                                placeholder-text: "XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX-XXXXXXX";
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "Nome (opcional)";
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                            }
+                            LineEdit {
+                                text <=> root.new-device-name;
+                                placeholder-text: "Ex.: Notebook, Celular...";
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Compartilhar minhas pastas atuais com este dispositivo";
+                            checked <=> root.new-device-share-folders;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            ActionButton {
+                                label: "Cancelar";
+                                clicked => { root.show-add-device = false; }
+                            }
+                            ActionButton {
+                                label: "Adicionar Dispositivo";
+                                primary: true;
+                                clicked => { root.add-device-submitted(); }
+                            }
+                        }
+                    }
+                }
+
                 if root.devices.length == 0 : Rectangle {
                     height: 120px;
                     border-radius: 10px;
@@ -713,13 +1018,21 @@ export component AppWindow inherits Window {
                     border-color: Theme.border;
 
                     VerticalLayout {
+                        padding: 16px;
                         alignment: center;
+                        spacing: 6px;
                         Text {
                             text: root.connected
                                 ? "Nenhum dispositivo remoto configurado."
                                 : "Aguardando conexão com o Syncthing...";
                             color: Theme.text-secondary;
                             font-size: 13px;
+                            horizontal-alignment: center;
+                        }
+                        if root.connected : Text {
+                            text: "Use \"+ Adicionar Dispositivo\" acima ou copie seu ID para parear outro aparelho.";
+                            color: Theme.text-muted;
+                            font-size: 11px;
                             horizontal-alignment: center;
                         }
                     }
@@ -740,6 +1053,46 @@ export component AppWindow inherits Window {
                 alignment: start;
                 spacing: 12px;
                 padding-right: 6px;
+
+                // Card 0: Assistente de Primeira Configuração
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    HorizontalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+
+                        VerticalLayout {
+                            spacing: 3px;
+                            horizontal-stretch: 1;
+
+                            Text {
+                                text: "Assistente de Configuração Inicial";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "Verifica o Syncthing, gera o config.xml, habilita o serviço e ajuda a configurar pasta e dispositivo.";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            ActionButton {
+                                label: "Abrir Assistente";
+                                primary: true;
+                                clicked => { root.open-wizard-clicked(); }
+                            }
+                        }
+                    }
+                }
 
                 // Card 1: systemd --user
                 Rectangle {
@@ -995,6 +1348,410 @@ export component AppWindow inherits Window {
                 color: Theme.text-muted;
                 font-size: 11px;
                 vertical-alignment: center;
+            }
+        }
+    }
+
+    // First-Time Setup Wizard Overlay
+    if root.show-setup-wizard : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000bb;
+
+        // Block clicks to background
+        TouchArea {}
+
+        Rectangle {
+            width: Math.min(640px, parent.width - 32px);
+            height: Math.min(540px, parent.height - 32px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                // Wizard Header
+                VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Configuração Inicial do Syncthing";
+                        color: Theme.text;
+                        font-size: 17px;
+                        font-weight: 700;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        ChoiceChip {
+                            label: "1. Preparação";
+                            selected: root.wizard-step == 0;
+                            clicked => { root.wizard-step = 0; }
+                        }
+
+                        ChoiceChip {
+                            label: "2. Identidade e Pasta";
+                            selected: root.wizard-step == 1;
+                            enabled: root.connected;
+                            clicked => { root.wizard-step = 1; }
+                        }
+
+                        ChoiceChip {
+                            label: "3. Conectar Dispositivo";
+                            selected: root.wizard-step == 2;
+                            enabled: root.connected;
+                            clicked => { root.wizard-step = 2; }
+                        }
+                    }
+                }
+
+                // Feedback messages inside wizard
+                if root.wizard-error != "" : Rectangle {
+                    border-radius: 7px;
+                    background: #2e1619;
+                    border-width: 1px;
+                    border-color: #61272e;
+
+                    HorizontalLayout {
+                        padding: 9px;
+                        Text {
+                            text: root.wizard-error;
+                            color: Theme.err;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                if root.wizard-info != "" : Rectangle {
+                    border-radius: 7px;
+                    background: #15243d;
+                    border-width: 1px;
+                    border-color: #274473;
+
+                    HorizontalLayout {
+                        padding: 9px;
+                        Text {
+                            text: root.wizard-info;
+                            color: #9ec0ff;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Wizard Body (Scrollable)
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        padding-right: 6px;
+
+                        // Step 0: Environment & Service
+                        if root.wizard-step == 0 : VerticalLayout {
+                            spacing: 10px;
+
+                            CheckRow {
+                                title: "1. Binário do Syncthing";
+                                detail: root.env-binary-ok
+                                    ? "Encontrado (" + root.env-binary-version + ")"
+                                    : root.env-install-hint;
+                                badge-label: root.env-binary-ok ? "Instalado" : "Faltando";
+                                badge-tone: root.env-binary-ok ? 0 : 3;
+                            }
+
+                            CheckRow {
+                                title: "2. Configuração inicial (config.xml e API Key)";
+                                detail: root.env-config-ok
+                                    ? root.env-config-path
+                                    : "Ainda não inicializado. O assistente gera automaticamente com 'syncthing generate'.";
+                                badge-label: root.env-config-ok ? "Pronto" : "Pendente";
+                                badge-tone: root.env-config-ok ? 0 : 2;
+                            }
+
+                            CheckRow {
+                                title: "3. Serviço em execução";
+                                detail: root.connected
+                                    ? "Syncthing está ativo e conectado à API."
+                                    : (root.service-available
+                                        ? "Pronto para habilitar e iniciar syncthing.service via systemd --user."
+                                        : "Pronto para iniciar o Syncthing em segundo plano.");
+                                badge-label: root.connected ? "Conectado" : "Offline";
+                                badge-tone: root.connected ? 0 : 2;
+                            }
+
+                            if root.service-available : CheckBox {
+                                text: "Habilitar inicialização automática com o usuário (systemctl --user enable)";
+                                checked <=> root.wizard-enable-autostart;
+                                enabled: !root.wizard-busy;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                padding-top: 4px;
+
+                                ActionButton {
+                                    label: root.wizard-busy
+                                        ? "Configurando..."
+                                        : (root.connected
+                                            ? "Reaplicar / Verificar Serviço"
+                                            : "Habilitar e Configurar Automaticamente");
+                                    primary: true;
+                                    enabled: root.env-binary-ok && !root.wizard-busy;
+                                    clicked => { root.wizard-auto-setup-clicked(); }
+                                }
+
+                                ActionButton {
+                                    label: "Verificar novamente";
+                                    enabled: !root.wizard-busy;
+                                    clicked => { root.wizard-check-env-clicked(); }
+                                }
+                            }
+                        }
+
+                        // Step 1: Device Identity & First Folder
+                        if root.wizard-step == 1 : VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "Identidade deste dispositivo";
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.wizard-device-name;
+                                            placeholder-text: "Ex.: PC-Arch, Desktop...";
+                                        }
+                                        ActionButton {
+                                            label: "Salvar nome";
+                                            clicked => { root.wizard-rename-device-clicked(); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "Seu ID do Syncthing (compartilhe com outros dispositivos)";
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text: root.full-local-id-text;
+                                            read-only: true;
+                                        }
+                                        ActionButton {
+                                            label: "Copiar ID";
+                                            enabled: root.full-local-id-text != "";
+                                            clicked => { root.copy-local-id-clicked(); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    HorizontalLayout {
+                                        alignment: space-between;
+                                        Text {
+                                            text: "Adicionar pasta inicial (opcional)";
+                                            color: Theme.text;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                        }
+                                        Text {
+                                            text: "Pastas atuais: " + root.folders.length;
+                                            color: Theme.text-muted;
+                                            font-size: 11px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.new-folder-label;
+                                            placeholder-text: "Rótulo (ex.: Documentos)";
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 2;
+                                            text <=> root.new-folder-path;
+                                            placeholder-text: "Caminho local (ex.: ~/Sync)";
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+
+                                        ChoiceChip {
+                                            label: "Enviar e Receber";
+                                            selected: root.new-folder-type == 0;
+                                            clicked => { root.new-folder-type = 0; }
+                                        }
+                                        ChoiceChip {
+                                            label: "Somente Enviar";
+                                            selected: root.new-folder-type == 1;
+                                            clicked => { root.new-folder-type = 1; }
+                                        }
+                                        ChoiceChip {
+                                            label: "Somente Receber";
+                                            selected: root.new-folder-type == 2;
+                                            clicked => { root.new-folder-type = 2; }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        ActionButton {
+                                            label: "Adicionar Pasta";
+                                            primary: true;
+                                            clicked => { root.add-folder-submitted(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Step 2: Connect Remote Device
+                        if root.wizard-step == 2 : VerticalLayout {
+                            spacing: 12px;
+
+                            Rectangle {
+                                border-radius: 8px;
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: "Conectar outro computador ou celular (opcional)";
+                                        color: Theme.text;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: "Cole o ID do Syncthing do outro dispositivo abaixo. No outro aparelho, adicione também o seu ID para aceitar a conexão.";
+                                        color: Theme.text-secondary;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+
+                                    LineEdit {
+                                        text <=> root.new-device-id;
+                                        placeholder-text: "ID do dispositivo remoto (XXXXXXX-XXXXXXX-...)";
+                                    }
+
+                                    LineEdit {
+                                        text <=> root.new-device-name;
+                                        placeholder-text: "Nome do dispositivo (ex.: Notebook, Celular)";
+                                    }
+
+                                    CheckBox {
+                                        text: "Compartilhar minhas pastas atuais com este dispositivo";
+                                        checked <=> root.new-device-share-folders;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        ActionButton {
+                                            label: "Adicionar Dispositivo";
+                                            primary: true;
+                                            clicked => { root.add-device-submitted(); }
+                                        }
+
+                                        ActionButton {
+                                            label: "Copiar meu ID";
+                                            enabled: root.full-local-id-text != "";
+                                            clicked => { root.copy-local-id-clicked(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Wizard Footer
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        if root.wizard-step == 0 : ActionButton {
+                            label: "Pular por enquanto";
+                            enabled: !root.wizard-busy;
+                            clicked => { root.wizard-finish-clicked(); }
+                        }
+
+                        if root.wizard-step > 0 : ActionButton {
+                            label: "Voltar";
+                            clicked => { root.wizard-step = root.wizard-step - 1; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        if root.wizard-step < 2 : ActionButton {
+                            label: "Próximo";
+                            primary: root.connected;
+                            enabled: root.connected && !root.wizard-busy;
+                            clicked => { root.wizard-step = root.wizard-step + 1; }
+                        }
+
+                        if root.wizard-step == 2 : ActionButton {
+                            label: "Concluir";
+                            primary: true;
+                            clicked => { root.wizard-finish-clicked(); }
+                        }
+                    }
+                }
             }
         }
     }

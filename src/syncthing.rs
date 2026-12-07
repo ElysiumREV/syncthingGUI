@@ -1,7 +1,9 @@
-use crate::config::AppSettings;
+use crate::config::{expand_tilde, AppSettings};
 use crate::format::{compute_progress_percent, translate_folder_state, translate_folder_type};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fs;
 use std::time::{Duration, Instant};
 use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::Agent;
@@ -46,6 +48,7 @@ pub struct DeviceSnapshot {
 #[derive(Debug, Clone)]
 pub struct SyncthingSnapshot {
     pub my_id: String,
+    pub my_device_name: String,
     pub version: String,
     pub uptime_secs: u64,
     pub down_rate_bps: f64,
@@ -104,6 +107,16 @@ impl SyncthingClient {
             .post(&url)
             .header("X-API-Key", &self.api_key)
             .send_empty()
+            .map_err(|e| format_ureq_error(e, &self.base_url))?;
+        Ok(())
+    }
+
+    fn post_json<B: Serialize>(&self, path: &str, body: &B) -> Result<(), String> {
+        let url = format!("{}{}", self.base_url, path);
+        self.agent
+            .post(&url)
+            .header("X-API-Key", &self.api_key)
+            .send_json(body)
             .map_err(|e| format_ureq_error(e, &self.base_url))?;
         Ok(())
     }
@@ -209,8 +222,10 @@ impl SyncthingClient {
         folders.sort_by_key(|a| a.label.to_lowercase());
 
         let mut devices = Vec::new();
+        let mut my_device_name = String::new();
         for d in config_devices {
             if d.device_id == status.my_id {
+                my_device_name = d.name;
                 continue;
             }
             let conn = connections.connections.get(&d.device_id);
@@ -247,6 +262,7 @@ impl SyncthingClient {
         Ok((
             SyncthingSnapshot {
                 my_id: status.my_id,
+                my_device_name,
                 version: version.version,
                 uptime_secs: status.uptime,
                 down_rate_bps,
@@ -290,6 +306,182 @@ impl SyncthingClient {
 
     pub fn shutdown(&self) -> Result<(), String> {
         self.post_empty("/rest/system/shutdown")
+    }
+
+    pub fn rename_local_device(&self, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Informe um nome válido para este dispositivo.".to_string());
+        }
+        let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
+        if status.my_id.is_empty() {
+            return Err("Não foi possível identificar o ID deste dispositivo.".to_string());
+        }
+        #[derive(Serialize)]
+        struct NamePatch<'a> {
+            name: &'a str,
+        }
+        let path = format!("/rest/config/devices/{}", url_encode(&status.my_id));
+        self.patch_json(&path, &NamePatch { name: trimmed })
+    }
+
+    pub fn add_folder(
+        &self,
+        label: &str,
+        raw_path: &str,
+        folder_type: &str,
+        share_with_all_devices: bool,
+    ) -> Result<String, String> {
+        let label = label.trim();
+        let raw_path = raw_path.trim();
+        if label.is_empty() {
+            return Err("Informe um rótulo para a pasta (ex.: Documentos).".to_string());
+        }
+        if raw_path.is_empty() {
+            return Err("Informe o caminho local da pasta.".to_string());
+        }
+
+        let resolved_path = expand_tilde(raw_path);
+        fs::create_dir_all(&resolved_path).map_err(|e| {
+            format!(
+                "Não foi possível criar a pasta {}: {e}",
+                resolved_path.display()
+            )
+        })?;
+
+        let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
+        let existing_folders: Vec<ApiConfigFolder> =
+            self.get_json("/rest/config/folders").unwrap_or_default();
+
+        let base_slug = slugify_folder_id(label);
+        let mut folder_id = base_slug.clone();
+        let mut suffix = 2u32;
+        while existing_folders.iter().any(|f| f.id == folder_id) {
+            folder_id = format!("{base_slug}-{suffix}");
+            suffix += 1;
+        }
+
+        let mut device_entries = Vec::new();
+        if !status.my_id.is_empty() {
+            device_entries.push(json!({ "deviceID": status.my_id }));
+        }
+        if share_with_all_devices {
+            if let Ok(devs) = self.get_json::<Vec<ApiConfigDevice>>("/rest/config/devices") {
+                for d in devs {
+                    if d.device_id != status.my_id && !d.device_id.is_empty() {
+                        device_entries.push(json!({ "deviceID": d.device_id }));
+                    }
+                }
+            }
+        }
+
+        let mut folder_obj: Value = self
+            .get_json("/rest/config/defaults/folder")
+            .unwrap_or_else(|_| json!({}));
+
+        if let Some(map) = folder_obj.as_object_mut() {
+            map.insert("id".to_string(), json!(folder_id));
+            map.insert("label".to_string(), json!(label));
+            map.insert(
+                "path".to_string(),
+                json!(resolved_path.to_string_lossy().to_string()),
+            );
+            map.insert("type".to_string(), json!(folder_type));
+            map.insert("paused".to_string(), json!(false));
+            map.insert("devices".to_string(), Value::Array(device_entries));
+        }
+
+        self.post_json("/rest/config/folders", &folder_obj)?;
+        Ok(folder_id)
+    }
+
+    pub fn add_device(
+        &self,
+        raw_device_id: &str,
+        name: &str,
+        share_existing_folders: bool,
+    ) -> Result<(), String> {
+        let device_id = raw_device_id.trim().to_uppercase();
+        if device_id.len() < 7 {
+            return Err("Informe um ID de dispositivo do Syncthing válido.".to_string());
+        }
+
+        let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
+        if device_id == status.my_id {
+            return Err("Esse ID pertence a este próprio dispositivo.".to_string());
+        }
+
+        let mut device_obj: Value = self
+            .get_json("/rest/config/defaults/device")
+            .unwrap_or_else(|_| json!({}));
+
+        let trimmed_name = name.trim();
+        if let Some(map) = device_obj.as_object_mut() {
+            map.insert("deviceID".to_string(), json!(device_id));
+            if !trimmed_name.is_empty() {
+                map.insert("name".to_string(), json!(trimmed_name));
+            }
+            map.insert("paused".to_string(), json!(false));
+        }
+
+        self.post_json("/rest/config/devices", &device_obj)?;
+
+        if share_existing_folders {
+            if let Ok(folders) = self.get_json::<Vec<Value>>("/rest/config/folders") {
+                for folder in folders {
+                    let Some(folder_id) = folder.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let mut devs = folder
+                        .get("devices")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let already_shared = devs.iter().any(|entry| {
+                        entry
+                            .get("deviceID")
+                            .and_then(Value::as_str)
+                            .map(|id| id == device_id)
+                            .unwrap_or(false)
+                    });
+                    if !already_shared {
+                        devs.push(json!({ "deviceID": device_id }));
+                        let patch_path = format!("/rest/config/folders/{}", url_encode(folder_id));
+                        let _ = self.patch_json(&patch_path, &json!({ "devices": devs }));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+pub fn folder_type_from_index(idx: i32) -> &'static str {
+    match idx {
+        1 => "sendonly",
+        2 => "receiveonly",
+        _ => "sendreceive",
+    }
+}
+
+pub fn slugify_folder_id(label: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "pasta-sync".to_string()
+    } else {
+        trimmed
     }
 }
 
@@ -442,5 +634,12 @@ mod tests {
     fn encodes_folder_ids() {
         assert_eq!(url_encode("abc-123_def"), "abc-123_def");
         assert_eq!(url_encode("my folder/1"), "my%20folder%2F1");
+    }
+
+    #[test]
+    fn slugifies_folder_labels() {
+        assert_eq!(slugify_folder_id("Meus Documentos!"), "meus-documentos");
+        assert_eq!(slugify_folder_id("  Sync_01 "), "sync-01");
+        assert_eq!(slugify_folder_id("!!!"), "pasta-sync");
     }
 }
