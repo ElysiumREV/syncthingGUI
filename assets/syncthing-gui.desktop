@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Syncthing GUI
+GenericName=Gerenciador de Sincronização
+Comment=Interface leve em Rust e Slint para o Syncthing
+Exec=syncthing-gui
+Icon=syncthing-gui
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=syncthing;sync;files;backup;
+StartupWMClass=syncthing-gui

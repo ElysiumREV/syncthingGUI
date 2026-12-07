@@ -2,8 +2,10 @@
 
 mod config;
 mod format;
+mod notify;
 mod service;
 mod syncthing;
+mod tray;
 mod worker;
 
 use config::{
@@ -13,12 +15,15 @@ use config::{
 use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tray::{TrayAction, TrayController};
 use worker::{spawn_worker, WorkerCommand};
 
 slint::include_modules!();
 
 fn main() -> Result<(), slint::PlatformError> {
+    let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
+
     let ui = AppWindow::new()?;
     let (initial_settings, initial_notice, should_show_wizard) = load_settings();
 
@@ -27,52 +32,138 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_settings_poll_secs(initial_settings.poll_interval_secs.to_string().into());
     ui.set_settings_ignore_tls(initial_settings.ignore_tls_errors);
     ui.set_settings_close_behavior(initial_settings.close_behavior.to_index());
+    ui.set_settings_notifications(initial_settings.notifications_enabled);
+    ui.set_desktop_entry_supported(notify::desktop_entry_supported());
+    ui.set_desktop_entry_installed(notify::desktop_entry_installed());
     ui.set_new_folder_path(default_sync_folder_path().into());
     ui.set_show_setup_wizard(should_show_wizard);
 
-    let allow_close = Arc::new(AtomicBool::new(false));
+    let window_visible = Arc::new(AtomicBool::new(false));
+    let worker_tx_slot: Arc<OnceLock<std::sync::mpsc::Sender<WorkerCommand>>> =
+        Arc::new(OnceLock::new());
+
+    let tray = {
+        let ui_weak = ui.as_weak();
+        let window_visible = Arc::clone(&window_visible);
+        let worker_tx_slot = Arc::clone(&worker_tx_slot);
+        Arc::new(TrayController::spawn(Arc::new(move |action| match action {
+            TrayAction::ShowWindow => {
+                let wv = Arc::clone(&window_visible);
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    let _ = ui.show();
+                    wv.store(true, Ordering::SeqCst);
+                });
+            }
+            TrayAction::ToggleWindow => {
+                let wv = Arc::clone(&window_visible);
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    if wv.load(Ordering::SeqCst) {
+                        let _ = ui.hide();
+                        wv.store(false, Ordering::SeqCst);
+                    } else {
+                        let _ = ui.show();
+                        wv.store(true, Ordering::SeqCst);
+                    }
+                });
+            }
+            TrayAction::RescanAll => {
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::RescanAll);
+                }
+            }
+            TrayAction::OpenWebUi => {
+                let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                    let url = normalize_base_url(&ui.get_settings_url());
+                    std::thread::spawn(move || {
+                        let _ = open::that_detached(&url);
+                    });
+                });
+            }
+            TrayAction::StartService => {
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::StartService);
+                }
+            }
+            TrayAction::QuitGuiOnly => {
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+            }
+            TrayAction::QuitAndStopSyncthing => {
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::StopSyncthingAndExit);
+                } else {
+                    let _ = slint::invoke_from_event_loop(|| {
+                        let _ = slint::quit_event_loop();
+                    });
+                }
+            }
+        })))
+    };
+
+    let tray_active = tray.is_active();
+    ui.set_tray_available(tray_active);
+
     let (tx, worker_handle) = spawn_worker(
         ui.as_weak(),
         initial_settings,
         initial_notice,
-        Arc::clone(&allow_close),
+        Arc::clone(&tray),
     );
+    let _ = worker_tx_slot.set(tx.clone());
 
     // Intercept window close (X button / Hyprland killactive / Alt+F4)
     {
         let ui_weak = ui.as_weak();
-        let allow_close = Arc::clone(&allow_close);
+        let window_visible = Arc::clone(&window_visible);
         let tx = tx.clone();
         ui.window().on_close_requested(move || {
-            if allow_close.load(Ordering::SeqCst) {
-                return CloseRequestResponse::HideWindow;
-            }
             let Some(ui) = ui_weak.upgrade() else {
+                let _ = slint::quit_event_loop();
                 return CloseRequestResponse::HideWindow;
             };
-
-            let syncthing_running = ui.get_connected() || ui.get_service_active();
-            if !syncthing_running {
-                allow_close.store(true, Ordering::SeqCst);
-                return CloseRequestResponse::HideWindow;
-            }
 
             if ui.get_closing_in_progress() {
                 return CloseRequestResponse::KeepWindowShown;
             }
 
-            match CloseBehavior::from_index(ui.get_settings_close_behavior()) {
+            let behavior = CloseBehavior::from_index(ui.get_settings_close_behavior());
+            let syncthing_running = ui.get_connected() || ui.get_service_active();
+
+            match behavior {
+                CloseBehavior::MinimizeToTray if tray_active => {
+                    window_visible.store(false, Ordering::SeqCst);
+                    CloseRequestResponse::HideWindow
+                }
                 CloseBehavior::CloseGuiOnly => {
-                    allow_close.store(true, Ordering::SeqCst);
+                    window_visible.store(false, Ordering::SeqCst);
+                    let _ = slint::quit_event_loop();
                     CloseRequestResponse::HideWindow
                 }
                 CloseBehavior::StopAndClose => {
-                    ui.set_show_close_dialog(true);
-                    ui.set_closing_in_progress(true);
-                    let _ = tx.send(WorkerCommand::StopSyncthingAndExit);
-                    CloseRequestResponse::KeepWindowShown
+                    if syncthing_running {
+                        ui.set_show_close_dialog(true);
+                        ui.set_closing_in_progress(true);
+                        let _ = tx.send(WorkerCommand::StopSyncthingAndExit);
+                        CloseRequestResponse::KeepWindowShown
+                    } else {
+                        window_visible.store(false, Ordering::SeqCst);
+                        let _ = slint::quit_event_loop();
+                        CloseRequestResponse::HideWindow
+                    }
                 }
-                CloseBehavior::Ask => {
+                _ => {
+                    if !syncthing_running && !tray_active {
+                        window_visible.store(false, Ordering::SeqCst);
+                        let _ = slint::quit_event_loop();
+                        return CloseRequestResponse::HideWindow;
+                    }
+                    if !syncthing_running {
+                        // Syncthing already offline: close cleanly without nagging
+                        window_visible.store(false, Ordering::SeqCst);
+                        let _ = slint::quit_event_loop();
+                        return CloseRequestResponse::HideWindow;
+                    }
                     ui.set_remember_close_choice(false);
                     ui.set_show_close_dialog(true);
                     CloseRequestResponse::KeepWindowShown
@@ -338,7 +429,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Native folder picker (runs on a separate thread to never block Slint UI)
+    // Native folder picker
     {
         let ui_weak = ui.as_weak();
         ui.on_pick_folder_clicked(move |target| {
@@ -355,7 +446,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
             let ui_weak = ui_weak.clone();
             std::thread::spawn(move || {
-                let mut dialog = rfd::FileDialog::new().set_title("Escolher pasta para sincronizar");
+                let mut dialog =
+                    rfd::FileDialog::new().set_title("Escolher pasta para sincronizar");
                 let start_dir = expand_tilde(&current_path);
                 if start_dir.is_dir() {
                     dialog = dialog.set_directory(&start_dir);
@@ -405,6 +497,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ignore_tls_errors: ui.get_settings_ignore_tls(),
                     close_behavior: CloseBehavior::from_index(ui.get_settings_close_behavior()),
                     setup_completed: true,
+                    notifications_enabled: ui.get_settings_notifications(),
                 };
                 let _ = tx.send(WorkerCommand::UpdateSettings(new_settings));
             }
@@ -445,6 +538,20 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = tx.send(WorkerCommand::SaveCloseBehavior(CloseBehavior::from_index(
                 idx,
             )));
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_notifications_toggled(move |enabled| {
+            let _ = tx.send(WorkerCommand::SetNotificationsEnabled(enabled));
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_install_desktop_entry_clicked(move || {
+            let _ = tx.send(WorkerCommand::InstallDesktopEntry);
         });
     }
 
@@ -556,7 +663,25 @@ fn main() -> Result<(), slint::PlatformError> {
     // Close dialog actions
     {
         let ui_weak = ui.as_weak();
-        let allow_close = Arc::clone(&allow_close);
+        let window_visible = Arc::clone(&window_visible);
+        let tx = tx.clone();
+        ui.on_close_minimize_to_tray_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_remember_close_choice() {
+                    let _ = tx.send(WorkerCommand::SaveCloseBehavior(
+                        CloseBehavior::MinimizeToTray,
+                    ));
+                }
+                ui.set_show_close_dialog(false);
+                window_visible.store(false, Ordering::SeqCst);
+                let _ = ui.hide();
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let window_visible = Arc::clone(&window_visible);
         let tx = tx.clone();
         ui.on_close_gui_only_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
@@ -565,8 +690,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         CloseBehavior::CloseGuiOnly,
                     ));
                 }
-                allow_close.store(true, Ordering::SeqCst);
+                window_visible.store(false, Ordering::SeqCst);
                 let _ = ui.hide();
+                let _ = slint::quit_event_loop();
             }
         });
     }
@@ -598,7 +724,13 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    let result = ui.run();
+    if !start_minimized || !tray_active {
+        ui.show()?;
+        window_visible.store(true, Ordering::SeqCst);
+    }
+
+    let result = slint::run_event_loop_until_quit();
+    tray.shutdown();
     let _ = tx.send(WorkerCommand::Shutdown);
     let _ = worker_handle.join();
     result

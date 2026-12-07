@@ -10,6 +10,7 @@ pub enum CloseBehavior {
     Ask,
     CloseGuiOnly,
     StopAndClose,
+    MinimizeToTray,
 }
 
 impl CloseBehavior {
@@ -18,6 +19,7 @@ impl CloseBehavior {
             CloseBehavior::Ask => 0,
             CloseBehavior::CloseGuiOnly => 1,
             CloseBehavior::StopAndClose => 2,
+            CloseBehavior::MinimizeToTray => 3,
         }
     }
 
@@ -25,9 +27,14 @@ impl CloseBehavior {
         match idx {
             1 => CloseBehavior::CloseGuiOnly,
             2 => CloseBehavior::StopAndClose,
+            3 => CloseBehavior::MinimizeToTray,
             _ => CloseBehavior::Ask,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +47,8 @@ pub struct AppSettings {
     pub close_behavior: CloseBehavior,
     #[serde(default)]
     pub setup_completed: bool,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -51,6 +60,7 @@ impl Default for AppSettings {
             ignore_tls_errors: true,
             close_behavior: CloseBehavior::Ask,
             setup_completed: false,
+            notifications_enabled: true,
         }
     }
 }
@@ -93,6 +103,7 @@ pub fn load_settings() -> (AppSettings, Option<String>, bool) {
                 ignore_tls_errors: true,
                 close_behavior: CloseBehavior::Ask,
                 setup_completed: has_key,
+                notifications_enabled: true,
             },
             Some(info),
             !has_key,

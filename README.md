@@ -13,13 +13,16 @@ Interface gráfica leve e multiplataforma (Linux/Wayland e Windows) para o [Sync
 - Pedidos pendentes de conexão de dispositivos e compartilhamento de pastas (aceitar ou recusar direto no app).
 - Edição e remoção de pastas e dispositivos, incluindo gerenciamento de quais dispositivos compartilham cada pasta.
 - Controle do serviço de usuário no Linux (`systemd --user` / `syncthing.service`): iniciar quando estiver offline, reiniciar, parar e habilitar/desabilitar inicialização automática com o usuário.
-- Opção ao fechar a janela: manter o Syncthing rodando em segundo plano ou fechar e desligar o serviço também (com escolha configurável).
+- Integração desktop completa: ícone na bandeja (**System Tray / Waybar** via `StatusNotifierItem` no Linux e bandeja nativa no Windows) com cor dinâmica por status, opção de **minimizar para a bandeja**, flag `--minimized`, notificações desktop e instalação em 1 clique do atalho `.desktop` + ícone SVG.
+- Opção ao fechar a janela: minimizar para a bandeja, manter o Syncthing rodando em segundo plano ou fechar e desligar o serviço também (com escolha configurável).
 
 ## Compilar e executar
 
 ```bash
 cargo build --release
 ./target/release/syncthing-gui
+# Ou para iniciar direto minimizado na bandeja (útil no exec-once do Hyprland):
+./target/release/syncthing-gui --minimized
 ```
 
 Para rodar os testes unitários:

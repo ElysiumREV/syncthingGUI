@@ -2,16 +2,18 @@ use crate::config::{
     discover_syncthing_config, normalize_base_url, save_settings, AppSettings, CloseBehavior,
 };
 use crate::format::{format_bytes, format_rate, format_uptime, short_device_id};
+use crate::notify;
 use crate::service::{self, EnvironmentCheck, ServiceStatus};
 use crate::syncthing::{
     folder_type_from_index, folder_type_to_index, RateSample, SyncthingClient, SyncthingSnapshot,
 };
+use crate::tray::{TrayController, TrayState, TrayStatus};
 use crate::{
     AppWindow, DeviceItem, FolderItem, PendingDeviceItem, PendingFolderItem, ShareDeviceItem,
 };
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+use slint::{ModelRc, SharedString, VecModel, Weak};
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -31,6 +33,8 @@ pub enum WorkerCommand {
     RestartService,
     SetAutostart(bool),
     SaveCloseBehavior(CloseBehavior),
+    SetNotificationsEnabled(bool),
+    InstallDesktopEntry,
     CheckEnvironment,
     RunInitialSetup { enable_autostart: bool },
     RenameLocalDevice(String),
@@ -79,16 +83,93 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+#[derive(Default)]
+struct NotificationTracker {
+    seen_pending_devices: HashSet<String>,
+    seen_pending_folders: HashSet<String>,
+    seen_errors: HashSet<String>,
+}
+
+impl NotificationTracker {
+    fn process(&mut self, snapshot: &SyncthingSnapshot, enabled: bool) {
+        let mut current_pdevs = HashSet::new();
+        for pd in &snapshot.pending_devices {
+            current_pdevs.insert(pd.id.clone());
+            if enabled && !self.seen_pending_devices.contains(&pd.id) {
+                notify::send_notification(
+                    "Novo dispositivo no Syncthing",
+                    &format!(
+                        "{} ({}) está pedindo para se conectar.",
+                        pd.name,
+                        short_device_id(&pd.id)
+                    ),
+                    false,
+                );
+            }
+        }
+        self.seen_pending_devices = current_pdevs;
+
+        let mut current_pfolders = HashSet::new();
+        for pf in &snapshot.pending_folders {
+            let key = format!("{}:{}", pf.folder_id, pf.offered_by_id);
+            current_pfolders.insert(key.clone());
+            if enabled && !self.seen_pending_folders.contains(&key) {
+                notify::send_notification(
+                    "Nova pasta compartilhada",
+                    &format!(
+                        "{} quer compartilhar a pasta \"{}\".",
+                        pf.offered_by_name, pf.label
+                    ),
+                    false,
+                );
+            }
+        }
+        self.seen_pending_folders = current_pfolders;
+
+        let mut current_errors = HashSet::new();
+        for f in &snapshot.folders {
+            if !f.error_message.is_empty() {
+                let key = format!("folder:{}:{}", f.id, f.error_message);
+                current_errors.insert(key.clone());
+                if enabled && !self.seen_errors.contains(&key) {
+                    notify::send_notification(
+                        &format!("Erro na pasta \"{}\"", f.label),
+                        &f.error_message,
+                        true,
+                    );
+                }
+            }
+        }
+        for err in &snapshot.system_errors {
+            let key = format!("sys:{err}");
+            current_errors.insert(key.clone());
+            if enabled && !self.seen_errors.contains(&key) {
+                notify::send_notification("Erro no Syncthing", err, true);
+            }
+        }
+        self.seen_errors = current_errors;
+    }
+}
+
+struct WorkerState {
+    settings: AppSettings,
+    client: SyncthingClient,
+    prev_sample: Option<RateSample>,
+    last_snapshot: Option<SyncthingSnapshot>,
+    notifier: NotificationTracker,
+    tray: Arc<TrayController>,
+}
+
 pub fn spawn_worker(
     ui_weak: Weak<AppWindow>,
     initial_settings: AppSettings,
     initial_notice: Option<String>,
-    allow_close: Arc<AtomicBool>,
+    tray: Arc<TrayController>,
 ) -> (Sender<WorkerCommand>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
     let handle = thread::spawn(move || {
-        worker_loop(ui_weak, rx, initial_settings, initial_notice, allow_close);
+        worker_loop(ui_weak, rx, initial_settings, initial_notice, tray);
     });
 
     (tx, handle)
@@ -97,49 +178,54 @@ pub fn spawn_worker(
 fn worker_loop(
     ui_weak: Weak<AppWindow>,
     rx: Receiver<WorkerCommand>,
-    mut settings: AppSettings,
+    initial_settings: AppSettings,
     initial_notice: Option<String>,
-    allow_close: Arc<AtomicBool>,
+    tray: Arc<TrayController>,
 ) {
-    let mut client = SyncthingClient::new(&settings);
-    let mut prev_sample: Option<RateSample> = None;
-    let mut last_snapshot: Option<SyncthingSnapshot> = None;
+    let client = SyncthingClient::new(&initial_settings);
+    let mut state = WorkerState {
+        settings: initial_settings,
+        client,
+        prev_sample: None,
+        last_snapshot: None,
+        notifier: NotificationTracker::default(),
+        tray,
+    };
 
     if let Some(notice) = initial_notice {
         push_notice(&ui_weak, notice);
     }
 
-    // Initial environment check & fetch immediately on startup
     push_env_check(&ui_weak, service::check_environment());
-    poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+    poll_once(&ui_weak, &mut state);
 
     loop {
-        let wait = Duration::from_secs(settings.poll_interval_secs.clamp(1, 60));
+        let wait = Duration::from_secs(state.settings.poll_interval_secs.clamp(1, 60));
         match rx.recv_timeout(wait) {
             Ok(cmd) => match cmd {
                 WorkerCommand::Shutdown => break,
                 WorkerCommand::RefreshNow => {
-                    poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                    poll_once(&ui_weak, &mut state);
                 }
-                WorkerCommand::RescanFolder(id) => match client.rescan_folder(&id) {
+                WorkerCommand::RescanFolder(id) => match state.client.rescan_folder(&id) {
                     Ok(()) => {
                         push_notice(&ui_weak, "Escaneamento iniciado.".to_string());
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                        poll_once(&ui_weak, &mut state);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
-                WorkerCommand::RescanAll => match client.rescan_all() {
+                WorkerCommand::RescanAll => match state.client.rescan_all() {
                     Ok(()) => {
                         push_notice(
                             &ui_weak,
                             "Escaneamento de todas as pastas iniciado.".to_string(),
                         );
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                        poll_once(&ui_weak, &mut state);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
                 WorkerCommand::ToggleFolderPause { id, paused } => {
-                    match client.set_folder_paused(&id, paused) {
+                    match state.client.set_folder_paused(&id, paused) {
                         Ok(()) => {
                             let msg = if paused {
                                 "Pasta pausada."
@@ -147,13 +233,13 @@ fn worker_loop(
                                 "Pasta retomada."
                             };
                             push_notice(&ui_weak, msg.to_string());
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
                 }
                 WorkerCommand::ToggleDevicePause { id, paused } => {
-                    match client.set_device_paused(&id, paused) {
+                    match state.client.set_device_paused(&id, paused) {
                         Ok(()) => {
                             let msg = if paused {
                                 "Dispositivo pausado."
@@ -161,7 +247,7 @@ fn worker_loop(
                                 "Dispositivo retomado."
                             };
                             push_notice(&ui_weak, msg.to_string());
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -169,32 +255,32 @@ fn worker_loop(
                 WorkerCommand::UpdateSettings(mut new_settings) => {
                     new_settings.base_url = normalize_base_url(&new_settings.base_url);
                     new_settings.poll_interval_secs = new_settings.poll_interval_secs.clamp(1, 60);
-                    new_settings.setup_completed = settings.setup_completed;
-                    settings = new_settings;
-                    client = SyncthingClient::new(&settings);
-                    prev_sample = None;
+                    new_settings.setup_completed = state.settings.setup_completed;
+                    state.settings = new_settings;
+                    state.client = SyncthingClient::new(&state.settings);
+                    state.prev_sample = None;
 
-                    match save_settings(&settings) {
+                    match save_settings(&state.settings) {
                         Ok(()) => push_notice(&ui_weak, "Configurações salvas.".to_string()),
                         Err(err) => push_error(&ui_weak, err),
                     }
-                    sync_settings_to_ui(&ui_weak, &settings);
-                    poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                    sync_settings_to_ui(&ui_weak, &state.settings);
+                    poll_once(&ui_weak, &mut state);
                 }
                 WorkerCommand::AutoDetectConfig => {
                     if let Some(discovered) = discover_syncthing_config() {
-                        settings.base_url = discovered.base_url;
-                        settings.api_key = discovered.api_key;
-                        client = SyncthingClient::new(&settings);
-                        prev_sample = None;
+                        state.settings.base_url = discovered.base_url;
+                        state.settings.api_key = discovered.api_key;
+                        state.client = SyncthingClient::new(&state.settings);
+                        state.prev_sample = None;
 
-                        let _ = save_settings(&settings);
-                        sync_settings_to_ui(&ui_weak, &settings);
+                        let _ = save_settings(&state.settings);
+                        sync_settings_to_ui(&ui_weak, &state.settings);
                         push_notice(
                             &ui_weak,
                             format!("Detectado em {}", discovered.source_path.display()),
                         );
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                        poll_once(&ui_weak, &mut state);
                     } else {
                         push_error(
                             &ui_weak,
@@ -210,16 +296,16 @@ fn worker_loop(
                             push_notice(&ui_weak, "Syncthing iniciado. Conectando...".to_string());
                             push_service_status(&ui_weak, service::query_status());
                             thread::sleep(Duration::from_millis(800));
-                            if settings.api_key.trim().is_empty() {
+                            if state.settings.api_key.trim().is_empty() {
                                 if let Some(discovered) = discover_syncthing_config() {
-                                    settings.base_url = discovered.base_url;
-                                    settings.api_key = discovered.api_key;
-                                    client = SyncthingClient::new(&settings);
-                                    let _ = save_settings(&settings);
-                                    sync_settings_to_ui(&ui_weak, &settings);
+                                    state.settings.base_url = discovered.base_url;
+                                    state.settings.api_key = discovered.api_key;
+                                    state.client = SyncthingClient::new(&state.settings);
+                                    let _ = save_settings(&state.settings);
+                                    sync_settings_to_ui(&ui_weak, &state.settings);
                                 }
                             }
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => {
                             push_error(&ui_weak, err);
@@ -232,12 +318,12 @@ fn worker_loop(
                     set_service_busy(&ui_weak, true);
                     match service::stop_service() {
                         Ok(()) => {
-                            prev_sample = None;
+                            state.prev_sample = None;
                             push_notice(
                                 &ui_weak,
                                 "Serviço syncthing parado via systemd.".to_string(),
                             );
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => {
                             push_error(&ui_weak, err);
@@ -250,14 +336,14 @@ fn worker_loop(
                     set_service_busy(&ui_weak, true);
                     match service::restart_service() {
                         Ok(()) => {
-                            prev_sample = None;
+                            state.prev_sample = None;
                             push_notice(
                                 &ui_weak,
                                 "Serviço syncthing reiniciado via systemd.".to_string(),
                             );
                             push_service_status(&ui_weak, service::query_status());
                             thread::sleep(Duration::from_millis(800));
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => {
                             push_error(&ui_weak, err);
@@ -283,33 +369,41 @@ fn worker_loop(
                     set_service_busy(&ui_weak, false);
                 }
                 WorkerCommand::SaveCloseBehavior(behavior) => {
-                    settings.close_behavior = behavior;
-                    let _ = save_settings(&settings);
-                    sync_settings_to_ui(&ui_weak, &settings);
+                    state.settings.close_behavior = behavior;
+                    let _ = save_settings(&state.settings);
+                    sync_settings_to_ui(&ui_weak, &state.settings);
                 }
+                WorkerCommand::SetNotificationsEnabled(enabled) => {
+                    state.settings.notifications_enabled = enabled;
+                    let _ = save_settings(&state.settings);
+                    sync_settings_to_ui(&ui_weak, &state.settings);
+                }
+                WorkerCommand::InstallDesktopEntry => match notify::install_linux_desktop_entry() {
+                    Ok(msg) => {
+                        push_notice(&ui_weak, msg);
+                        let installed = notify::desktop_entry_installed();
+                        let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                            ui.set_desktop_entry_installed(installed);
+                        });
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
                 WorkerCommand::CheckEnvironment => {
                     push_env_check(&ui_weak, service::check_environment());
-                    poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                    poll_once(&ui_weak, &mut state);
                 }
                 WorkerCommand::RunInitialSetup { enable_autostart } => {
-                    run_initial_setup(
-                        &ui_weak,
-                        &mut settings,
-                        &mut client,
-                        &mut prev_sample,
-                        &mut last_snapshot,
-                        enable_autostart,
-                    );
+                    run_initial_setup(&ui_weak, &mut state, enable_autostart);
                 }
                 WorkerCommand::RenameLocalDevice(new_name) => {
                     set_wizard_feedback(&ui_weak, String::new(), String::new());
-                    match client.rename_local_device(&new_name) {
+                    match state.client.rename_local_device(&new_name) {
                         Ok(()) => {
                             let msg =
                                 format!("Nome deste dispositivo atualizado para \"{new_name}\".");
                             set_wizard_feedback(&ui_weak, msg.clone(), String::new());
                             push_notice(&ui_weak, msg);
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => {
                             set_wizard_feedback(&ui_weak, String::new(), err.clone());
@@ -325,7 +419,10 @@ fn worker_loop(
                 } => {
                     set_wizard_feedback(&ui_weak, String::new(), String::new());
                     let ftype = folder_type_from_index(folder_type_idx);
-                    match client.add_folder(&label, &path, ftype, share_with_all) {
+                    match state
+                        .client
+                        .add_folder(&label, &path, ftype, share_with_all)
+                    {
                         Ok(folder_id) => {
                             let msg = format!("Pasta \"{label}\" ({folder_id}) adicionada!");
                             set_wizard_feedback(&ui_weak, msg.clone(), String::new());
@@ -334,7 +431,7 @@ fn worker_loop(
                                 ui.set_new_folder_label("".into());
                                 ui.set_show_add_folder(false);
                             });
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => {
                             set_wizard_feedback(&ui_weak, String::new(), err.clone());
@@ -343,7 +440,7 @@ fn worker_loop(
                     }
                 }
                 WorkerCommand::OpenEditFolder(folder_id) => {
-                    if let Some(snap) = &last_snapshot {
+                    if let Some(snap) = &state.last_snapshot {
                         if let Some(folder) = snap.folders.iter().find(|f| f.id == folder_id) {
                             let id = folder.id.clone();
                             let label = folder.label.clone();
@@ -381,19 +478,22 @@ fn worker_loop(
                     shared_device_ids,
                 } => {
                     let ftype = folder_type_from_index(folder_type_idx);
-                    match client.update_folder(&id, &label, ftype, &shared_device_ids) {
+                    match state
+                        .client
+                        .update_folder(&id, &label, ftype, &shared_device_ids)
+                    {
                         Ok(()) => {
                             push_notice(&ui_weak, format!("Pasta \"{label}\" atualizada."));
                             let _ = ui_weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_edit_folder(false);
                                 ui.set_confirm_delete_folder(false);
                             });
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
                 }
-                WorkerCommand::DeleteFolder(id) => match client.delete_folder(&id) {
+                WorkerCommand::DeleteFolder(id) => match state.client.delete_folder(&id) {
                     Ok(()) => {
                         push_notice(
                             &ui_weak,
@@ -404,7 +504,7 @@ fn worker_loop(
                             ui.set_show_edit_folder(false);
                             ui.set_confirm_delete_folder(false);
                         });
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                        poll_once(&ui_weak, &mut state);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -414,7 +514,10 @@ fn worker_loop(
                     share_existing_folders,
                 } => {
                     set_wizard_feedback(&ui_weak, String::new(), String::new());
-                    match client.add_device(&device_id, &name, share_existing_folders) {
+                    match state
+                        .client
+                        .add_device(&device_id, &name, share_existing_folders)
+                    {
                         Ok(()) => {
                             let display = if name.trim().is_empty() {
                                 short_device_id(&device_id)
@@ -429,7 +532,7 @@ fn worker_loop(
                                 ui.set_new_device_name("".into());
                                 ui.set_show_add_device(false);
                             });
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => {
                             set_wizard_feedback(&ui_weak, String::new(), err.clone());
@@ -437,45 +540,50 @@ fn worker_loop(
                         }
                     }
                 }
-                WorkerCommand::RenameDevice { id, name } => match client.rename_device(&id, &name) {
-                    Ok(()) => {
-                        push_notice(&ui_weak, format!("Dispositivo renomeado para \"{name}\"."));
-                        let _ = ui_weak.upgrade_in_event_loop(|ui| {
-                            ui.set_show_edit_device(false);
-                            ui.set_confirm_delete_device(false);
-                        });
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                WorkerCommand::RenameDevice { id, name } => {
+                    match state.client.rename_device(&id, &name) {
+                        Ok(()) => {
+                            push_notice(
+                                &ui_weak,
+                                format!("Dispositivo renomeado para \"{name}\"."),
+                            );
+                            let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                                ui.set_show_edit_device(false);
+                                ui.set_confirm_delete_device(false);
+                            });
+                            poll_once(&ui_weak, &mut state);
+                        }
+                        Err(err) => push_error(&ui_weak, err),
                     }
-                    Err(err) => push_error(&ui_weak, err),
-                },
-                WorkerCommand::DeleteDevice(id) => match client.delete_device(&id) {
+                }
+                WorkerCommand::DeleteDevice(id) => match state.client.delete_device(&id) {
                     Ok(()) => {
                         push_notice(&ui_weak, "Dispositivo removido do Syncthing.".to_string());
                         let _ = ui_weak.upgrade_in_event_loop(|ui| {
                             ui.set_show_edit_device(false);
                             ui.set_confirm_delete_device(false);
                         });
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                        poll_once(&ui_weak, &mut state);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
                 WorkerCommand::AcceptPendingDevice { id, name } => {
-                    match client.add_device(&id, &name, false) {
+                    match state.client.add_device(&id, &name, false) {
                         Ok(()) => {
                             push_notice(
                                 &ui_weak,
                                 format!("Dispositivo \"{name}\" aceito e adicionado!"),
                             );
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
                 }
                 WorkerCommand::DismissPendingDevice(id) => {
-                    match client.dismiss_pending_device(&id) {
+                    match state.client.dismiss_pending_device(&id) {
                         Ok(()) => {
                             push_notice(&ui_weak, "Solicitação de dispositivo recusada.".to_string());
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -488,7 +596,7 @@ fn worker_loop(
                     offered_by_id,
                 } => {
                     let ftype = folder_type_from_index(folder_type_idx);
-                    match client.accept_pending_folder(
+                    match state.client.accept_pending_folder(
                         &folder_id,
                         &label,
                         &path,
@@ -503,7 +611,7 @@ fn worker_loop(
                             let _ = ui_weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_accept_folder(false);
                             });
-                            poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                            poll_once(&ui_weak, &mut state);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -511,55 +619,47 @@ fn worker_loop(
                 WorkerCommand::DismissPendingFolder {
                     folder_id,
                     device_id,
-                } => match client.dismiss_pending_folder(&folder_id, &device_id) {
+                } => match state.client.dismiss_pending_folder(&folder_id, &device_id) {
                     Ok(()) => {
                         push_notice(
                             &ui_weak,
                             "Convite de pasta compartilhada recusado.".to_string(),
                         );
-                        poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                        poll_once(&ui_weak, &mut state);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
                 WorkerCommand::CompleteSetup => {
-                    settings.setup_completed = true;
-                    let _ = save_settings(&settings);
+                    state.settings.setup_completed = true;
+                    let _ = save_settings(&state.settings);
                     let _ = ui_weak.upgrade_in_event_loop(|ui| {
                         ui.set_show_setup_wizard(false);
                     });
-                    poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                    poll_once(&ui_weak, &mut state);
                 }
                 WorkerCommand::StopSyncthingAndExit => {
                     let svc = service::query_status();
                     if svc.available && svc.active {
                         let _ = service::stop_service();
                     } else {
-                        let _ = client.shutdown();
+                        let _ = state.client.shutdown();
                     }
 
-                    allow_close.store(true, Ordering::SeqCst);
-                    let _ = ui_weak.upgrade_in_event_loop(|ui| {
-                        let _ = ui.hide();
+                    let _ = slint::invoke_from_event_loop(|| {
+                        let _ = slint::quit_event_loop();
                     });
                     break;
                 }
             },
             Err(RecvTimeoutError::Timeout) => {
-                poll_once(&ui_weak, &client, &mut prev_sample, &mut last_snapshot);
+                poll_once(&ui_weak, &mut state);
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-fn run_initial_setup(
-    ui_weak: &Weak<AppWindow>,
-    settings: &mut AppSettings,
-    client: &mut SyncthingClient,
-    prev_sample: &mut Option<RateSample>,
-    last_snapshot: &mut Option<SyncthingSnapshot>,
-    enable_autostart: bool,
-) {
+fn run_initial_setup(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, enable_autostart: bool) {
     set_wizard_busy(ui_weak, true);
     set_wizard_feedback(
         ui_weak,
@@ -594,11 +694,11 @@ fn run_initial_setup(
     }
 
     if let Some(discovered) = discover_syncthing_config() {
-        settings.base_url = discovered.base_url;
-        settings.api_key = discovered.api_key;
-        *client = SyncthingClient::new(settings);
-        let _ = save_settings(settings);
-        sync_settings_to_ui(ui_weak, settings);
+        state.settings.base_url = discovered.base_url;
+        state.settings.api_key = discovered.api_key;
+        state.client = SyncthingClient::new(&state.settings);
+        let _ = save_settings(&state.settings);
+        sync_settings_to_ui(ui_weak, &state.settings);
     }
 
     env = service::check_environment();
@@ -615,7 +715,7 @@ fn run_initial_setup(
         }
     }
 
-    let already_connected = client.fetch_snapshot(None).is_ok();
+    let already_connected = state.client.fetch_snapshot(None).is_ok();
     if !already_connected {
         set_wizard_feedback(
             ui_weak,
@@ -638,18 +738,20 @@ fn run_initial_setup(
         if attempt > 0 {
             thread::sleep(Duration::from_millis(500));
         }
-        if settings.api_key.trim().is_empty() {
+        if state.settings.api_key.trim().is_empty() {
             if let Some(discovered) = discover_syncthing_config() {
-                settings.base_url = discovered.base_url;
-                settings.api_key = discovered.api_key;
-                *client = SyncthingClient::new(settings);
-                let _ = save_settings(settings);
-                sync_settings_to_ui(ui_weak, settings);
+                state.settings.base_url = discovered.base_url;
+                state.settings.api_key = discovered.api_key;
+                state.client = SyncthingClient::new(&state.settings);
+                let _ = save_settings(&state.settings);
+                sync_settings_to_ui(ui_weak, &state.settings);
             }
         }
-        if let Ok((snapshot, sample)) = client.fetch_snapshot(prev_sample.as_ref()) {
-            *prev_sample = Some(sample);
-            *last_snapshot = Some(snapshot.clone());
+        if let Ok((snapshot, sample)) = state.client.fetch_snapshot(state.prev_sample.as_ref()) {
+            let svc = service::query_status();
+            state.prev_sample = Some(sample);
+            state.last_snapshot = Some(snapshot.clone());
+            update_tray_from_snapshot(&state.tray, &snapshot, &svc);
             apply_snapshot(ui_weak, snapshot);
             connected_ok = true;
             break;
@@ -680,23 +782,29 @@ fn run_initial_setup(
     set_wizard_busy(ui_weak, false);
 }
 
-fn poll_once(
-    ui_weak: &Weak<AppWindow>,
-    client: &SyncthingClient,
-    prev_sample: &mut Option<RateSample>,
-    last_snapshot: &mut Option<SyncthingSnapshot>,
-) {
+fn poll_once(ui_weak: &Weak<AppWindow>, state: &mut WorkerState) {
     let svc_status = service::query_status();
-    push_service_status(ui_weak, svc_status);
+    push_service_status(ui_weak, svc_status.clone());
 
-    match client.fetch_snapshot(prev_sample.as_ref()) {
+    match state.client.fetch_snapshot(state.prev_sample.as_ref()) {
         Ok((snapshot, sample)) => {
-            *prev_sample = Some(sample);
-            *last_snapshot = Some(snapshot.clone());
+            state.prev_sample = Some(sample);
+            state
+                .notifier
+                .process(&snapshot, state.settings.notifications_enabled);
+            update_tray_from_snapshot(&state.tray, &snapshot, &svc_status);
+            state.last_snapshot = Some(snapshot.clone());
             apply_snapshot(ui_weak, snapshot);
         }
         Err(err) => {
-            *prev_sample = None;
+            state.prev_sample = None;
+            state.tray.update(TrayState {
+                status: TrayStatus::Offline,
+                summary: "Syncthing · Offline".to_string(),
+                connected: false,
+                service_available: svc_status.available,
+                service_active: svc_status.active,
+            });
             let _ = ui_weak.upgrade_in_event_loop(move |ui| {
                 ui.set_connected(false);
                 ui.set_down_rate_text("0 B/s".into());
@@ -705,6 +813,54 @@ fn poll_once(
             });
         }
     }
+}
+
+fn update_tray_from_snapshot(
+    tray: &TrayController,
+    snapshot: &SyncthingSnapshot,
+    svc: &ServiceStatus,
+) {
+    let has_error = !snapshot.system_errors.is_empty()
+        || snapshot.folders.iter().any(|f| f.state_tone == 3);
+    let has_pending = !snapshot.pending_devices.is_empty() || !snapshot.pending_folders.is_empty();
+    let is_syncing = snapshot.folders.iter().any(|f| f.state_tone == 1);
+    let connected_devs = snapshot.devices.iter().filter(|d| d.connected).count();
+
+    let (status, summary) = if has_error {
+        (TrayStatus::Error, "Syncthing · Erro de sincronização".to_string())
+    } else if has_pending {
+        let total = snapshot.pending_devices.len() + snapshot.pending_folders.len();
+        (
+            TrayStatus::Pending,
+            format!("Syncthing · {total} pedido(s) pendente(s)"),
+        )
+    } else if is_syncing {
+        (
+            TrayStatus::Syncing,
+            format!(
+                "Sincronizando · ↓ {} · ↑ {}",
+                format_rate(snapshot.down_rate_bps),
+                format_rate(snapshot.up_rate_bps)
+            ),
+        )
+    } else {
+        (
+            TrayStatus::Synced,
+            format!(
+                "Sincronizado · {}/{} dispositivos",
+                connected_devs,
+                snapshot.devices.len()
+            ),
+        )
+    };
+
+    tray.update(TrayState {
+        status,
+        summary,
+        connected: true,
+        service_available: svc.available,
+        service_active: svc.active,
+    });
 }
 
 fn push_env_check(ui_weak: &Weak<AppWindow>, env: EnvironmentCheck) {
@@ -935,6 +1091,7 @@ fn sync_settings_to_ui(ui_weak: &Weak<AppWindow>, settings: &AppSettings) {
     let poll = settings.poll_interval_secs.to_string();
     let ignore_tls = settings.ignore_tls_errors;
     let close_behavior_idx = settings.close_behavior.to_index();
+    let notifications = settings.notifications_enabled;
 
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         ui.set_settings_url(url.into());
@@ -942,6 +1099,7 @@ fn sync_settings_to_ui(ui_weak: &Weak<AppWindow>, settings: &AppSettings) {
         ui.set_settings_poll_secs(poll.into());
         ui.set_settings_ignore_tls(ignore_tls);
         ui.set_settings_close_behavior(close_behavior_idx);
+        ui.set_settings_notifications(notifications);
     });
 }
 
