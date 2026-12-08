@@ -1317,6 +1317,7 @@ fn apply_snapshot(
         .collect();
 
     let was_disconnected = cache.connected != Some(true);
+    let recovered_from_offline = cache.connected == Some(false);
     let version_changed = cache.version != version;
     let local_id_changed = cache.local_id != local_id;
     let full_id_changed = cache.full_id != full_id;
@@ -1426,6 +1427,9 @@ fn apply_snapshot(
         if has_sys_error || was_disconnected {
             ui.set_banner_error(sys_error.into());
         }
+        if recovered_from_offline {
+            ui.set_notice_text("".into());
+        }
         if connected_devs_changed {
             ui.set_connected_devices_count(connected_devices);
         }
@@ -1473,8 +1477,17 @@ fn sync_settings_to_ui(ui_weak: &Weak<AppWindow>, settings: &AppSettings) {
 }
 
 fn push_notice(ui_weak: &Weak<AppWindow>, msg: String) {
+    let ui_weak_for_timer = ui_weak.clone();
+    let expected = msg.clone();
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         ui.set_notice_text(msg.into());
+        slint::Timer::single_shot(Duration::from_secs(5), move || {
+            if let Some(ui) = ui_weak_for_timer.upgrade() {
+                if ui.get_notice_text().as_str() == expected {
+                    ui.set_notice_text("".into());
+                }
+            }
+        });
     });
 }
 

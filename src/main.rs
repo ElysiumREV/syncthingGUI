@@ -51,11 +51,10 @@ fn main() -> Result<(), slint::PlatformError> {
         instance::InstanceAcquisition::AlreadyRunning => return Ok(()),
     };
 
-    // Set Wayland app_id / X11 WM_CLASS before creating the window so Hyprland
-    // rules and StartupWMClass in the .desktop file match cleanly.
-    let _ = slint::set_xdg_app_id("syncthing-gui");
-
     let ui = AppWindow::new()?;
+    // Must be called after AppWindow::new() creates the Slint context and before ui.show(),
+    // so Wayland/X11 receive app_id / WM_CLASS = "syncthing-gui".
+    let _ = slint::set_xdg_app_id("syncthing-gui");
     let _ = wake_ui_slot.set(ui.as_weak());
     let (initial_settings, initial_notice, should_show_wizard) = load_settings();
 
@@ -447,7 +446,18 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_copy_text_clicked(move |text| {
             if let Some(ui) = ui_weak.upgrade() {
                 match service::copy_to_clipboard(text.as_str()) {
-                    Ok(()) => ui.set_notice_text("ID copiado para a área de transferência!".into()),
+                    Ok(()) => {
+                        let msg = "ID copiado para a área de transferência!";
+                        ui.set_notice_text(msg.into());
+                        let ui_weak = ui_weak.clone();
+                        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                if ui.get_notice_text() == msg {
+                                    ui.set_notice_text("".into());
+                                }
+                            }
+                        });
+                    }
                     Err(err) => ui.set_banner_error(err.into()),
                 }
             }
@@ -745,6 +755,14 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_notice_text(msg.into());
                         ui.set_wizard_info(msg.into());
                         ui.set_wizard_error("".into());
+                        let ui_weak = ui_weak.clone();
+                        slint::Timer::single_shot(std::time::Duration::from_secs(4), move || {
+                            if let Some(ui) = ui_weak.upgrade() {
+                                if ui.get_notice_text() == msg {
+                                    ui.set_notice_text("".into());
+                                }
+                            }
+                        });
                     }
                     Err(err) => {
                         ui.set_wizard_error(err.clone().into());
