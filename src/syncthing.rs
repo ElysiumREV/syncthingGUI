@@ -1,5 +1,7 @@
 use crate::config::{expand_tilde, AppSettings};
-use crate::format::{compute_progress_percent, translate_folder_state, translate_folder_type};
+use crate::format::{
+    compute_progress_percent, format_iso_timestamp, translate_folder_state, translate_folder_type,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -31,8 +33,60 @@ pub struct FolderSnapshot {
     pub global_bytes: u64,
     pub need_files: u64,
     pub need_bytes: u64,
+    pub receive_only_total_items: u64,
+    pub fs_watcher_enabled: bool,
+    pub rescan_interval_s: u64,
+    pub versioning_type: String,
+    pub versioning_param: String,
     pub error_message: String,
     pub shared_device_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderUpdate {
+    pub id: String,
+    pub label: String,
+    pub folder_type: String,
+    pub shared_device_ids: Vec<String>,
+    pub fs_watcher_enabled: bool,
+    pub rescan_interval_s: u64,
+    pub versioning_type_idx: i32,
+    pub versioning_param: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceUpdate {
+    pub id: String,
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub compression: String,
+    pub auto_accept_folders: bool,
+    pub introducer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncthingOptions {
+    pub max_recv_kbps: i64,
+    pub max_send_kbps: i64,
+    pub limit_bandwidth_in_lan: bool,
+    pub global_announce_enabled: bool,
+    pub local_announce_enabled: bool,
+    pub relays_enabled: bool,
+    pub nat_enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentChangeEntry {
+    pub time: String,
+    pub folder_label: String,
+    pub action: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemLogEntry {
+    pub when: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +147,12 @@ pub struct DeviceSnapshot {
     pub client_version: String,
     pub in_bytes_total: u64,
     pub out_bytes_total: u64,
+    pub addresses: Vec<String>,
+    pub compression: String,
+    pub auto_accept_folders: bool,
+    pub introducer: bool,
+    pub last_seen: String,
+    pub completion_percent: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -105,8 +165,7 @@ pub struct SyncthingSnapshot {
     pub up_rate_bps: f64,
     pub total_in_bytes: u64,
     pub total_out_bytes: u64,
-    pub max_recv_kbps: i64,
-    pub max_send_kbps: i64,
+    pub options: SyncthingOptions,
     pub folders: Vec<FolderSnapshot>,
     pub devices: Vec<DeviceSnapshot>,
     pub pending_devices: Vec<PendingDevice>,
@@ -212,6 +271,8 @@ impl SyncthingClient {
         let config_devices: Vec<ApiConfigDevice> = self.get_json("/rest/config/devices")?;
         let connections: ApiConnectionsResponse = self.get_json("/rest/system/connections")?;
         let options: ApiConfigOptions = self.get_json("/rest/config/options").unwrap_or_default();
+        let device_stats: HashMap<String, ApiDeviceStats> =
+            self.get_json("/rest/stats/device").unwrap_or_default();
         let errors_resp: ApiSystemErrors = self.get_json("/rest/system/error").unwrap_or_default();
         let pending_devs_map: HashMap<String, ApiPendingDevice> = self
             .get_json("/rest/cluster/pending/devices")
@@ -288,6 +349,8 @@ impl SyncthingClient {
                 .filter(|id| !id.is_empty() && id != &status.my_id)
                 .collect();
 
+            let (versioning_type, versioning_param) = extract_versioning_info(&f.versioning);
+
             folders.push(FolderSnapshot {
                 id: f.id,
                 label,
@@ -302,6 +365,11 @@ impl SyncthingClient {
                 global_bytes: db_status.global_bytes,
                 need_files: db_status.need_files,
                 need_bytes: db_status.need_bytes,
+                receive_only_total_items: db_status.receive_only_total_items,
+                fs_watcher_enabled: f.fs_watcher_enabled,
+                rescan_interval_s: f.rescan_interval_s,
+                versioning_type,
+                versioning_param,
                 error_message,
                 shared_device_ids,
             });
@@ -321,16 +389,46 @@ impl SyncthingClient {
             } else {
                 d.name
             };
+            let connected = conn.map(|c| c.connected).unwrap_or(false);
+            let completion_percent = if connected && !d.paused {
+                self.get_json::<ApiCompletionResponse>(&format!(
+                    "/rest/db/completion?device={}",
+                    url_encode(&d.device_id)
+                ))
+                .ok()
+                .map(|c| c.completion as f32)
+            } else {
+                None
+            };
+            let last_seen = device_stats
+                .get(&d.device_id)
+                .map(|s| format_iso_timestamp(&s.last_seen))
+                .unwrap_or_else(|| "Nunca".to_string());
+
             devices.push(DeviceSnapshot {
                 id: d.device_id,
                 name,
                 paused: d.paused,
-                connected: conn.map(|c| c.connected).unwrap_or(false),
+                connected,
                 address: conn.map(|c| c.address.clone()).unwrap_or_default(),
                 conn_type: conn.map(|c| c.conn_type.clone()).unwrap_or_default(),
                 client_version: conn.map(|c| c.client_version.clone()).unwrap_or_default(),
                 in_bytes_total: conn.map(|c| c.in_bytes_total).unwrap_or(0),
                 out_bytes_total: conn.map(|c| c.out_bytes_total).unwrap_or(0),
+                addresses: if d.addresses.is_empty() {
+                    vec!["dynamic".to_string()]
+                } else {
+                    d.addresses
+                },
+                compression: if d.compression.is_empty() {
+                    "metadata".to_string()
+                } else {
+                    d.compression
+                },
+                auto_accept_folders: d.auto_accept_folders,
+                introducer: d.introducer,
+                last_seen,
+                completion_percent,
             });
         }
         devices.sort_by(|a, b| {
@@ -402,8 +500,15 @@ impl SyncthingClient {
                 up_rate_bps,
                 total_in_bytes: connections.total.in_bytes_total,
                 total_out_bytes: connections.total.out_bytes_total,
-                max_recv_kbps: options.max_recv_kbps.max(0),
-                max_send_kbps: options.max_send_kbps.max(0),
+                options: SyncthingOptions {
+                    max_recv_kbps: options.max_recv_kbps.max(0),
+                    max_send_kbps: options.max_send_kbps.max(0),
+                    limit_bandwidth_in_lan: options.limit_bandwidth_in_lan,
+                    global_announce_enabled: options.global_announce_enabled,
+                    local_announce_enabled: options.local_announce_enabled,
+                    relays_enabled: options.relays_enabled,
+                    nat_enabled: options.nat_enabled,
+                },
                 folders,
                 devices,
                 pending_devices,
@@ -593,14 +698,8 @@ impl SyncthingClient {
         Ok(())
     }
 
-    pub fn update_folder(
-        &self,
-        folder_id: &str,
-        label: &str,
-        folder_type: &str,
-        shared_device_ids: &[String],
-    ) -> Result<(), String> {
-        let label = label.trim();
+    pub fn update_folder(&self, update: &FolderUpdate) -> Result<(), String> {
+        let label = update.label.trim();
         if label.is_empty() {
             return Err("O rótulo da pasta não pode ficar vazio.".to_string());
         }
@@ -610,21 +709,47 @@ impl SyncthingClient {
         if !status.my_id.is_empty() {
             device_entries.push(json!({ "deviceID": status.my_id }));
         }
-        for dev_id in shared_device_ids {
+        for dev_id in &update.shared_device_ids {
             if !dev_id.is_empty() && dev_id != &status.my_id {
                 device_entries.push(json!({ "deviceID": dev_id }));
             }
         }
 
-        let path = format!("/rest/config/folders/{}", url_encode(folder_id));
+        let versioning = build_versioning_json(update.versioning_type_idx, &update.versioning_param);
+        let path = format!("/rest/config/folders/{}", url_encode(&update.id));
         self.patch_json(
             &path,
             &json!({
                 "label": label,
-                "type": folder_type,
+                "type": update.folder_type,
                 "devices": device_entries,
+                "fsWatcherEnabled": update.fs_watcher_enabled,
+                "rescanIntervalS": update.rescan_interval_s,
+                "versioning": versioning,
             }),
         )
+    }
+
+    pub fn get_folder_ignores(&self, folder_id: &str) -> Result<String, String> {
+        let path = format!("/rest/db/ignores?folder={}", url_encode(folder_id));
+        let resp: ApiFolderIgnores = self.get_json(&path)?;
+        Ok(resp.ignore.unwrap_or_default().join("\n"))
+    }
+
+    pub fn set_folder_ignores(&self, folder_id: &str, text: &str) -> Result<(), String> {
+        let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+        let path = format!("/rest/db/ignores?folder={}", url_encode(folder_id));
+        self.post_json(&path, &json!({ "ignore": lines }))
+    }
+
+    pub fn revert_folder(&self, folder_id: &str) -> Result<(), String> {
+        let path = format!("/rest/db/revert?folder={}", url_encode(folder_id));
+        self.post_empty(&path)
+    }
+
+    pub fn override_folder(&self, folder_id: &str) -> Result<(), String> {
+        let path = format!("/rest/db/override?folder={}", url_encode(folder_id));
+        self.post_empty(&path)
     }
 
     pub fn delete_folder(&self, folder_id: &str) -> Result<(), String> {
@@ -632,13 +757,33 @@ impl SyncthingClient {
         self.delete(&path)
     }
 
-    pub fn rename_device(&self, device_id: &str, new_name: &str) -> Result<(), String> {
-        let trimmed = new_name.trim();
+    pub fn update_device(&self, update: &DeviceUpdate) -> Result<(), String> {
+        let trimmed = update.name.trim();
         if trimmed.is_empty() {
             return Err("Informe um nome válido para o dispositivo.".to_string());
         }
-        let path = format!("/rest/config/devices/{}", url_encode(device_id));
-        self.patch_json(&path, &json!({ "name": trimmed }))
+        let addrs: Vec<String> = update
+            .addresses
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        let addrs = if addrs.is_empty() {
+            vec!["dynamic".to_string()]
+        } else {
+            addrs
+        };
+        let path = format!("/rest/config/devices/{}", url_encode(&update.id));
+        self.patch_json(
+            &path,
+            &json!({
+                "name": trimmed,
+                "addresses": addrs,
+                "compression": update.compression,
+                "autoAcceptFolders": update.auto_accept_folders,
+                "introducer": update.introducer,
+            }),
+        )
     }
 
     pub fn delete_device(&self, device_id: &str) -> Result<(), String> {
@@ -750,14 +895,75 @@ impl SyncthingClient {
         self.post_empty("/rest/system/resume")
     }
 
-    pub fn set_bandwidth_limits(&self, max_recv_kbps: i64, max_send_kbps: i64) -> Result<(), String> {
+    pub fn update_options(&self, opts: &SyncthingOptions) -> Result<(), String> {
         self.patch_json(
             "/rest/config/options",
             &json!({
-                "maxRecvKbps": max_recv_kbps.max(0),
-                "maxSendKbps": max_send_kbps.max(0),
+                "maxRecvKbps": opts.max_recv_kbps.max(0),
+                "maxSendKbps": opts.max_send_kbps.max(0),
+                "limitBandwidthInLan": opts.limit_bandwidth_in_lan,
+                "globalAnnounceEnabled": opts.global_announce_enabled,
+                "localAnnounceEnabled": opts.local_announce_enabled,
+                "relaysEnabled": opts.relays_enabled,
+                "natEnabled": opts.nat_enabled,
             }),
         )
+    }
+
+    pub fn restart_syncthing(&self) -> Result<(), String> {
+        self.post_empty("/rest/system/restart")
+    }
+
+    pub fn clear_system_errors(&self) -> Result<(), String> {
+        self.post_empty("/rest/system/error/clear")
+    }
+
+    pub fn fetch_recent_changes(&self) -> Result<Vec<RecentChangeEntry>, String> {
+        let events: Vec<ApiDiskEvent> = self
+            .get_json("/rest/events/disk?limit=60&timeout=0")
+            .unwrap_or_default();
+        let mut items: Vec<RecentChangeEntry> = events
+            .into_iter()
+            .rev()
+            .map(|ev| {
+                let action = match ev.data.action.as_str() {
+                    "added" => "Adicionado",
+                    "deleted" => "Removido",
+                    "modified" => "Modificado",
+                    _ => "Alterado",
+                };
+                let folder_label = if ev.data.label.trim().is_empty() {
+                    ev.data.folder
+                } else {
+                    ev.data.label
+                };
+                RecentChangeEntry {
+                    time: format_iso_timestamp(&ev.time),
+                    folder_label,
+                    action: action.to_string(),
+                    path: ev.data.path,
+                }
+            })
+            .collect();
+        items.truncate(60);
+        Ok(items)
+    }
+
+    pub fn fetch_system_logs(&self) -> Result<Vec<SystemLogEntry>, String> {
+        let resp: ApiSystemLogs = self.get_json("/rest/system/log")?;
+        let mut items: Vec<SystemLogEntry> = resp
+            .messages
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .take(80)
+            .map(|m| SystemLogEntry {
+                when: format_iso_timestamp(&m.when),
+                message: m.message.trim().to_string(),
+            })
+            .collect();
+        items.truncate(80);
+        Ok(items)
     }
 
     pub fn fetch_folder_details(
@@ -933,6 +1139,91 @@ pub fn folder_type_to_index(folder_type: &str) -> i32 {
     }
 }
 
+pub fn compression_from_index(idx: i32) -> &'static str {
+    match idx {
+        1 => "always",
+        2 => "never",
+        _ => "metadata",
+    }
+}
+
+pub fn compression_to_index(compression: &str) -> i32 {
+    match compression {
+        "always" => 1,
+        "never" => 2,
+        _ => 0,
+    }
+}
+
+pub fn versioning_type_to_index(vtype: &str) -> i32 {
+    match vtype {
+        "trashcan" => 1,
+        "simple" => 2,
+        "staggered" => 3,
+        _ => 0,
+    }
+}
+
+fn extract_versioning_info(v: &ApiFolderVersioning) -> (String, String) {
+    match v.vtype.as_str() {
+        "trashcan" => {
+            let days = v
+                .params
+                .get("cleanoutDays")
+                .cloned()
+                .unwrap_or_else(|| "0".to_string());
+            ("trashcan".to_string(), days)
+        }
+        "simple" => {
+            let keep = v
+                .params
+                .get("keep")
+                .cloned()
+                .unwrap_or_else(|| "5".to_string());
+            ("simple".to_string(), keep)
+        }
+        "staggered" => {
+            let secs = v
+                .params
+                .get("maxAge")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(365 * 86_400);
+            let days = secs / 86_400;
+            ("staggered".to_string(), days.to_string())
+        }
+        _ => (String::new(), String::new()),
+    }
+}
+
+fn build_versioning_json(type_idx: i32, param: &str) -> Value {
+    let trimmed = param.trim();
+    match type_idx {
+        1 => {
+            let days = trimmed.parse::<u64>().unwrap_or(0).to_string();
+            json!({
+                "type": "trashcan",
+                "params": { "cleanoutDays": days }
+            })
+        }
+        2 => {
+            let keep = trimmed.parse::<u64>().unwrap_or(5).max(1).to_string();
+            json!({
+                "type": "simple",
+                "params": { "keep": keep }
+            })
+        }
+        3 => {
+            let days = trimmed.parse::<u64>().unwrap_or(365);
+            let max_age_secs = (days.saturating_mul(86_400)).to_string();
+            json!({
+                "type": "staggered",
+                "params": { "maxAge": max_age_secs }
+            })
+        }
+        _ => json!({ "type": "", "params": {} }),
+    }
+}
+
 pub fn slugify_folder_id(label: &str) -> String {
     let mut out = String::new();
     let mut last_dash = false;
@@ -1003,6 +1294,7 @@ struct ApiSystemVersion {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct ApiConfigFolder {
     #[serde(default)]
     id: String,
@@ -1015,7 +1307,26 @@ struct ApiConfigFolder {
     #[serde(default)]
     paused: bool,
     #[serde(default)]
+    fs_watcher_enabled: bool,
+    #[serde(default)]
+    rescan_interval_s: u64,
+    #[serde(default)]
+    versioning: ApiFolderVersioning,
+    #[serde(default)]
     devices: Vec<ApiFolderDeviceRef>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiFolderVersioning {
+    #[serde(rename = "type", default)]
+    vtype: String,
+    #[serde(default)]
+    params: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiFolderIgnores {
+    ignore: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1046,6 +1357,7 @@ struct ApiPendingFolderOffer {
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct ApiConfigDevice {
     #[serde(rename = "deviceID", default)]
     device_id: String,
@@ -1053,6 +1365,14 @@ struct ApiConfigDevice {
     name: String,
     #[serde(default)]
     paused: bool,
+    #[serde(default)]
+    addresses: Vec<String>,
+    #[serde(default)]
+    compression: String,
+    #[serde(default)]
+    auto_accept_folders: bool,
+    #[serde(default)]
+    introducer: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1070,6 +1390,8 @@ struct ApiFolderStatus {
     need_bytes: u64,
     #[serde(default)]
     need_files: u64,
+    #[serde(default)]
+    receive_only_total_items: u64,
     #[serde(default)]
     error: String,
     #[serde(default)]
@@ -1130,6 +1452,62 @@ struct ApiConfigOptions {
     max_recv_kbps: i64,
     #[serde(default)]
     max_send_kbps: i64,
+    #[serde(default)]
+    limit_bandwidth_in_lan: bool,
+    #[serde(default)]
+    global_announce_enabled: bool,
+    #[serde(default)]
+    local_announce_enabled: bool,
+    #[serde(default)]
+    relays_enabled: bool,
+    #[serde(default)]
+    nat_enabled: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiDeviceStats {
+    #[serde(default)]
+    last_seen: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiCompletionResponse {
+    #[serde(default)]
+    completion: f64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiDiskEvent {
+    #[serde(default)]
+    time: String,
+    #[serde(default)]
+    data: ApiDiskEventData,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiDiskEventData {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiSystemLogs {
+    messages: Option<Vec<ApiSystemLogMessage>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiSystemLogMessage {
+    #[serde(default)]
+    when: String,
+    #[serde(default)]
+    message: String,
 }
 
 #[derive(Debug, Deserialize, Default)]

@@ -8,6 +8,7 @@ description = "Lightweight cross-platform GUI for Syncthing built with Rust and 
 [dependencies]
 directories = "6"
 open = "5"
+qrcode = { version = "0.14", default-features = false }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }

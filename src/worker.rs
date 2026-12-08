@@ -5,13 +5,14 @@ use crate::format::{format_bytes, format_rate, format_uptime, short_device_id};
 use crate::notify;
 use crate::service::{self, EnvironmentCheck, ServiceStatus};
 use crate::syncthing::{
-    delete_conflict_file, folder_type_from_index, folder_type_to_index, RateSample,
-    SyncthingClient, SyncthingSnapshot,
+    compression_from_index, compression_to_index, delete_conflict_file, folder_type_from_index,
+    folder_type_to_index, versioning_type_to_index, DeviceUpdate, FolderUpdate, RateSample,
+    SyncthingClient, SyncthingOptions, SyncthingSnapshot,
 };
 use crate::tray::{TrayController, TrayState, TrayStatus};
 use crate::{
     AppWindow, DetailConflictItem, DetailErrorItem, DetailNeedItem, DeviceItem, FolderItem,
-    PendingDeviceItem, PendingFolderItem, ShareDeviceItem,
+    PendingDeviceItem, PendingFolderItem, RecentChangeItem, ShareDeviceItem, SystemLogItem,
 };
 use slint::{ModelRc, SharedString, VecModel, Weak};
 use std::collections::HashSet;
@@ -30,11 +31,13 @@ pub enum WorkerCommand {
     RescanAll,
     PauseAllDevices,
     ResumeAllDevices,
-    SetBandwidthLimits {
-        max_recv_kbps: i64,
-        max_send_kbps: i64,
-    },
+    UpdateOptions(SyncthingOptions),
+    RestartSyncthingApi,
+    ClearSystemErrors,
+    LoadActivity,
     OpenFolderDetails(String),
+    RevertFolder(String),
+    OverrideFolder(String),
     DeleteConflictFile {
         folder_id: String,
         full_path: String,
@@ -65,6 +68,11 @@ pub enum WorkerCommand {
         label: String,
         folder_type_idx: i32,
         shared_device_ids: Vec<String>,
+        fs_watcher_enabled: bool,
+        rescan_interval_s: u64,
+        versioning_type_idx: i32,
+        versioning_param: String,
+        ignores_text: String,
     },
     DeleteFolder(String),
     AddDevice {
@@ -72,9 +80,14 @@ pub enum WorkerCommand {
         name: String,
         share_existing_folders: bool,
     },
-    RenameDevice {
+    OpenEditDevice(String),
+    UpdateDevice {
         id: String,
         name: String,
+        addresses_csv: String,
+        compression_idx: i32,
+        auto_accept_folders: bool,
+        introducer: bool,
     },
     DeleteDevice(String),
     AcceptPendingDevice {
@@ -299,22 +312,63 @@ fn worker_loop(
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
-                WorkerCommand::SetBandwidthLimits {
-                    max_recv_kbps,
-                    max_send_kbps,
-                } => match state
-                    .client
-                    .set_bandwidth_limits(max_recv_kbps, max_send_kbps)
-                {
+                WorkerCommand::UpdateOptions(opts) => match state.client.update_options(&opts) {
                     Ok(()) => {
                         state.bandwidth_synced_once = false;
-                        push_notice(&ui_weak, "Limites de banda atualizados.".to_string());
+                        push_notice(
+                            &ui_weak,
+                            "Opções do Syncthing atualizadas com sucesso.".to_string(),
+                        );
                         poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
+                WorkerCommand::RestartSyncthingApi => match state.client.restart_syncthing() {
+                    Ok(()) => {
+                        state.prev_sample = None;
+                        state.cached_version = None;
+                        push_notice(&ui_weak, "Reiniciando o Syncthing...".to_string());
+                        thread::sleep(Duration::from_millis(900));
+                        poll_once(&ui_weak, &mut state, true);
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
+                WorkerCommand::ClearSystemErrors => match state.client.clear_system_errors() {
+                    Ok(()) => {
+                        push_notice(&ui_weak, "Erros do sistema limpos.".to_string());
+                        let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                            ui.set_banner_error("".into());
+                        });
+                        poll_once(&ui_weak, &mut state, false);
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
+                WorkerCommand::LoadActivity => {
+                    load_and_push_activity(&ui_weak, &state);
+                }
                 WorkerCommand::OpenFolderDetails(folder_id) => {
                     load_and_push_folder_details(&ui_weak, &state, &folder_id);
+                }
+                WorkerCommand::RevertFolder(folder_id) => {
+                    match state.client.revert_folder(&folder_id) {
+                        Ok(()) => {
+                            push_notice(&ui_weak, "Alterações locais revertidas.".to_string());
+                            poll_once(&ui_weak, &mut state, false);
+                        }
+                        Err(err) => push_error(&ui_weak, err),
+                    }
+                }
+                WorkerCommand::OverrideFolder(folder_id) => {
+                    match state.client.override_folder(&folder_id) {
+                        Ok(()) => {
+                            push_notice(
+                                &ui_weak,
+                                "Alterações locais enviadas (Sobrescrever).".to_string(),
+                            );
+                            poll_once(&ui_weak, &mut state, false);
+                        }
+                        Err(err) => push_error(&ui_weak, err),
+                    }
                 }
                 WorkerCommand::DeleteConflictFile {
                     folder_id,
@@ -550,6 +604,14 @@ fn worker_loop(
                             let label = folder.label.clone();
                             let path = folder.path.clone();
                             let type_idx = folder_type_to_index(&folder.folder_type_raw);
+                            let watcher = folder.fs_watcher_enabled;
+                            let rescan_s = folder.rescan_interval_s.to_string();
+                            let ver_idx = versioning_type_to_index(&folder.versioning_type);
+                            let ver_param = folder.versioning_param.clone();
+                            let ignores = state
+                                .client
+                                .get_folder_ignores(&folder.id)
+                                .unwrap_or_default();
                             let share_items: Vec<ShareDeviceItem> = snap
                                 .devices
                                 .iter()
@@ -562,10 +624,16 @@ fn worker_loop(
                                 .collect();
 
                             let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                                ui.set_edit_folder_tab(0);
                                 ui.set_edit_folder_id(id.into());
                                 ui.set_edit_folder_label(label.into());
                                 ui.set_edit_folder_path(path.into());
                                 ui.set_edit_folder_type(type_idx);
+                                ui.set_edit_folder_watcher(watcher);
+                                ui.set_edit_folder_rescan_secs(rescan_s.into());
+                                ui.set_edit_folder_versioning_type(ver_idx);
+                                ui.set_edit_folder_versioning_param(ver_param.into());
+                                ui.set_edit_folder_ignores(ignores.into());
                                 ui.set_edit_folder_share_devices(ModelRc::from(Rc::new(
                                     VecModel::from(share_items),
                                 )));
@@ -580,14 +648,32 @@ fn worker_loop(
                     label,
                     folder_type_idx,
                     shared_device_ids,
+                    fs_watcher_enabled,
+                    rescan_interval_s,
+                    versioning_type_idx,
+                    versioning_param,
+                    ignores_text,
                 } => {
-                    let ftype = folder_type_from_index(folder_type_idx);
-                    match state
-                        .client
-                        .update_folder(&id, &label, ftype, &shared_device_ids)
-                    {
+                    let update = FolderUpdate {
+                        id: id.clone(),
+                        label: label.clone(),
+                        folder_type: folder_type_from_index(folder_type_idx).to_string(),
+                        shared_device_ids,
+                        fs_watcher_enabled,
+                        rescan_interval_s,
+                        versioning_type_idx,
+                        versioning_param,
+                    };
+                    match state.client.update_folder(&update) {
                         Ok(()) => {
-                            push_notice(&ui_weak, format!("Pasta \"{label}\" atualizada."));
+                            if let Err(err) = state.client.set_folder_ignores(&id, &ignores_text) {
+                                push_error(
+                                    &ui_weak,
+                                    format!("Pasta salva, mas falha ao gravar .stignore: {err}"),
+                                );
+                            } else {
+                                push_notice(&ui_weak, format!("Pasta \"{label}\" atualizada."));
+                            }
                             let _ = ui_weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_edit_folder(false);
                                 ui.set_confirm_delete_folder(false);
@@ -644,13 +730,53 @@ fn worker_loop(
                         }
                     }
                 }
-                WorkerCommand::RenameDevice { id, name } => {
-                    match state.client.rename_device(&id, &name) {
+                WorkerCommand::OpenEditDevice(device_id) => {
+                    if let Some(snap) = &state.last_snapshot {
+                        if let Some(dev) = snap.devices.iter().find(|d| d.id == device_id) {
+                            let id = dev.id.clone();
+                            let name = dev.name.clone();
+                            let addrs = dev.addresses.join(", ");
+                            let comp_idx = compression_to_index(&dev.compression);
+                            let auto_accept = dev.auto_accept_folders;
+                            let introducer = dev.introducer;
+
+                            let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                                ui.set_edit_device_id(id.into());
+                                ui.set_edit_device_name(name.into());
+                                ui.set_edit_device_addresses(addrs.into());
+                                ui.set_edit_device_compression(comp_idx);
+                                ui.set_edit_device_auto_accept(auto_accept);
+                                ui.set_edit_device_introducer(introducer);
+                                ui.set_confirm_delete_device(false);
+                                ui.set_show_edit_device(true);
+                            });
+                        }
+                    }
+                }
+                WorkerCommand::UpdateDevice {
+                    id,
+                    name,
+                    addresses_csv,
+                    compression_idx,
+                    auto_accept_folders,
+                    introducer,
+                } => {
+                    let addresses: Vec<String> = addresses_csv
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let update = DeviceUpdate {
+                        id,
+                        name: name.clone(),
+                        addresses,
+                        compression: compression_from_index(compression_idx).to_string(),
+                        auto_accept_folders,
+                        introducer,
+                    };
+                    match state.client.update_device(&update) {
                         Ok(()) => {
-                            push_notice(
-                                &ui_weak,
-                                format!("Dispositivo renomeado para \"{name}\"."),
-                            );
+                            push_notice(&ui_weak, format!("Dispositivo \"{name}\" atualizado."));
                             let _ = ui_weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_edit_device(false);
                                 ui.set_confirm_delete_device(false);
@@ -1023,6 +1149,39 @@ fn update_tray_from_snapshot(
     });
 }
 
+fn load_and_push_activity(ui_weak: &Weak<AppWindow>, state: &WorkerState) {
+    let _ = ui_weak.upgrade_in_event_loop(|ui| {
+        ui.set_activity_loading(true);
+    });
+
+    let changes = state.client.fetch_recent_changes().unwrap_or_default();
+    let logs = state.client.fetch_system_logs().unwrap_or_default();
+
+    let change_items: Vec<RecentChangeItem> = changes
+        .into_iter()
+        .map(|c| RecentChangeItem {
+            time: SharedString::from(c.time),
+            folder: SharedString::from(c.folder_label),
+            action: SharedString::from(c.action),
+            path: SharedString::from(c.path),
+        })
+        .collect();
+
+    let log_items: Vec<SystemLogItem> = logs
+        .into_iter()
+        .map(|l| SystemLogItem {
+            when: SharedString::from(l.when),
+            message: SharedString::from(l.message),
+        })
+        .collect();
+
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_recent_changes(ModelRc::from(Rc::new(VecModel::from(change_items))));
+        ui.set_system_logs(ModelRc::from(Rc::new(VecModel::from(log_items))));
+        ui.set_activity_loading(false);
+    });
+}
+
 fn load_and_push_folder_details(ui_weak: &Weak<AppWindow>, state: &WorkerState, folder_id: &str) {
     let Some(snap) = &state.last_snapshot else {
         return;
@@ -1156,8 +1315,9 @@ fn apply_snapshot(
     let connected_devices = snapshot.devices.iter().filter(|d| d.connected).count() as i32;
     let all_devices_paused =
         !snapshot.devices.is_empty() && snapshot.devices.iter().all(|d| d.paused);
-    let max_recv = snapshot.max_recv_kbps;
-    let max_send = snapshot.max_send_kbps;
+    let max_recv = snapshot.options.max_recv_kbps;
+    let max_send = snapshot.options.max_send_kbps;
+    let syncthing_opts = snapshot.options;
     let bw_summary = format!(
         "Ativo no Syncthing: ↓ {}  ·  ↑ {}",
         if max_recv <= 0 {
@@ -1223,12 +1383,17 @@ fn apply_snapshot(
                 String::new()
             };
 
+            let can_revert = f.folder_type_raw == "receiveonly" && f.receive_only_total_items > 0;
+            let can_override = f.folder_type_raw == "sendonly" && (f.need_files > 0 || f.need_bytes > 0);
+
             FolderItem {
                 id: SharedString::from(f.id),
                 label: SharedString::from(f.label),
                 path: SharedString::from(f.path),
                 folder_type: SharedString::from(f.folder_type),
                 paused: f.paused,
+                can_revert,
+                can_override,
                 state_label: SharedString::from(f.state_label),
                 state_tone: f.state_tone,
                 progress: f.progress,
@@ -1244,11 +1409,19 @@ fn apply_snapshot(
         .into_iter()
         .map(|d| {
             let (status_label, status_tone) = if d.paused {
-                ("Pausado", 2)
+                ("Pausado".to_string(), 2)
             } else if d.connected {
-                ("Conectado", 0)
+                if let Some(pct) = d.completion_percent {
+                    if pct < 99.9 {
+                        (format!("Sincronizando · {:.0}%", pct), 1)
+                    } else {
+                        ("Conectado".to_string(), 0)
+                    }
+                } else {
+                    ("Conectado".to_string(), 0)
+                }
             } else {
-                ("Desconectado", 2)
+                ("Desconectado".to_string(), 2)
             };
 
             let detail_text = if d.connected {
@@ -1268,9 +1441,9 @@ fn apply_snapshot(
                     parts.join(" · ")
                 }
             } else if d.paused {
-                "Sincronização pausada para este dispositivo".to_string()
+                format!("Pausado · Visto por último: {}", d.last_seen)
             } else {
-                "Sem conexão ativa".to_string()
+                format!("Offline · Visto por último: {}", d.last_seen)
             };
 
             let traffic_text = format!(
@@ -1442,6 +1615,11 @@ fn apply_snapshot(
         if sync_bw_inputs {
             ui.set_settings_max_recv_kbps(max_recv.to_string().into());
             ui.set_settings_max_send_kbps(max_send.to_string().into());
+            ui.set_opt_limit_lan(syncthing_opts.limit_bandwidth_in_lan);
+            ui.set_opt_global_discovery(syncthing_opts.global_announce_enabled);
+            ui.set_opt_local_discovery(syncthing_opts.local_announce_enabled);
+            ui.set_opt_relays(syncthing_opts.relays_enabled);
+            ui.set_opt_nat(syncthing_opts.nat_enabled);
         }
         if folders_changed {
             ui.set_folders(ModelRc::from(Rc::new(VecModel::from(folder_items))));

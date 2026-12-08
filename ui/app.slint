@@ -1,4 +1,4 @@
-import { ScrollView, LineEdit, CheckBox } from "std-widgets.slint";
+import { ScrollView, LineEdit, CheckBox, TextEdit } from "std-widgets.slint";
 
 export struct FolderItem {
     id: string,
@@ -6,6 +6,8 @@ export struct FolderItem {
     path: string,
     folder-type: string,
     paused: bool,
+    can-revert: bool,
+    can-override: bool,
     state-label: string,
     // 0 = ok (green), 1 = active (blue), 2 = paused/neutral (amber), 3 = error (red)
     state-tone: int,
@@ -65,6 +67,18 @@ export struct DetailConflictItem {
     relative-path: string,
     full-path: string,
     size-text: string,
+}
+
+export struct RecentChangeItem {
+    time: string,
+    folder: string,
+    action: string,
+    path: string,
+}
+
+export struct SystemLogItem {
+    when: string,
+    message: string,
 }
 
 global Theme {
@@ -281,6 +295,8 @@ component FolderCard inherits Rectangle {
     callback toggle-pause(string, bool);
     callback edit-folder(string);
     callback folder-details(string);
+    callback revert-folder(string);
+    callback override-folder(string);
 
     border-radius: 10px;
     background: Theme.surface;
@@ -399,6 +415,18 @@ component FolderCard inherits Rectangle {
 
             HorizontalLayout {
                 spacing: 6px;
+
+                if item.can-revert : ActionButton {
+                    label: "Reverter locais";
+                    danger: true;
+                    clicked => { root.revert-folder(item.id); }
+                }
+
+                if item.can-override : ActionButton {
+                    label: "Sobrescrever";
+                    primary: true;
+                    clicked => { root.override-folder(item.id); }
+                }
 
                 ActionButton {
                     label: "Abrir";
@@ -570,6 +598,21 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-notifications: true;
     in-out property <string> settings-max-recv-kbps: "0";
     in-out property <string> settings-max-send-kbps: "0";
+    in-out property <bool> opt-limit-lan: false;
+    in-out property <bool> opt-global-discovery: true;
+    in-out property <bool> opt-local-discovery: true;
+    in-out property <bool> opt-relays: true;
+    in-out property <bool> opt-nat: true;
+
+    // Activity & Logs tab state
+    in-out property <int> activity-subtab: 0;
+    in property <bool> activity-loading: false;
+    in property <[RecentChangeItem]> recent-changes: [];
+    in property <[SystemLogItem]> system-logs: [];
+
+    // QR Code modal state
+    in-out property <bool> show-qr-modal: false;
+    in property <image> qr-image;
 
     // Folder details & conflicts modal state
     in-out property <bool> show-folder-details: false;
@@ -606,10 +649,16 @@ export component AppWindow inherits Window {
 
     // Edit folder & sharing modal state
     in-out property <bool> show-edit-folder: false;
+    in-out property <int> edit-folder-tab: 0;
     in-out property <string> edit-folder-id: "";
     in-out property <string> edit-folder-label: "";
     in-out property <string> edit-folder-path: "";
     in-out property <int> edit-folder-type: 0;
+    in-out property <bool> edit-folder-watcher: true;
+    in-out property <string> edit-folder-rescan-secs: "3600";
+    in-out property <int> edit-folder-versioning-type: 0;
+    in-out property <string> edit-folder-versioning-param: "0";
+    in-out property <string> edit-folder-ignores: "";
     in-out property <[ShareDeviceItem]> edit-folder-share-devices: [];
     in-out property <bool> confirm-delete-folder: false;
 
@@ -617,6 +666,10 @@ export component AppWindow inherits Window {
     in-out property <bool> show-edit-device: false;
     in-out property <string> edit-device-id: "";
     in-out property <string> edit-device-name: "";
+    in-out property <string> edit-device-addresses: "dynamic";
+    in-out property <int> edit-device-compression: 0;
+    in-out property <bool> edit-device-auto-accept: false;
+    in-out property <bool> edit-device-introducer: false;
     in-out property <bool> confirm-delete-device: false;
 
     // Accept pending folder modal state
@@ -636,7 +689,13 @@ export component AppWindow inherits Window {
     callback refresh-clicked();
     callback rescan-all-clicked();
     callback toggle-pause-all-clicked();
-    callback save-bandwidth-clicked();
+    callback save-syncthing-options-clicked();
+    callback restart-syncthing-api-clicked();
+    callback clear-system-errors-clicked();
+    callback load-activity-clicked();
+    callback revert-folder-clicked(string);
+    callback override-folder-clicked(string);
+    callback show-qr-clicked();
     callback folder-details-clicked(string);
     callback delete-conflict-clicked(string, string);
     callback open-web-ui-clicked();
@@ -693,6 +752,10 @@ export component AppWindow inherits Window {
                     root.show-close-dialog = false;
                     return accept;
                 }
+                if root.show-qr-modal {
+                    root.show-qr-modal = false;
+                    return accept;
+                }
                 if root.show-folder-details {
                     root.show-folder-details = false;
                     return accept;
@@ -734,6 +797,11 @@ export component AppWindow inherits Window {
             }
             if event.modifiers.control && event.text == "3" {
                 root.active-tab = 2;
+                root.load-activity-clicked();
+                return accept;
+            }
+            if event.modifiers.control && event.text == "4" {
+                root.active-tab = 3;
                 return accept;
             }
             return reject;
@@ -843,9 +911,18 @@ export component AppWindow inherits Window {
             }
 
             TabButton {
-                label: "Serviço e Conexão";
+                label: "Atividade";
                 active: root.active-tab == 2;
-                clicked => { root.active-tab = 2; }
+                clicked => {
+                    root.active-tab = 2;
+                    root.load-activity-clicked();
+                }
+            }
+
+            TabButton {
+                label: "Serviço e Conexão";
+                active: root.active-tab == 3;
+                clicked => { root.active-tab = 3; }
             }
         }
 
@@ -888,9 +965,9 @@ export component AppWindow inherits Window {
                             clicked => { root.open-wizard-clicked(); }
                         }
 
-                        if root.active-tab != 2 : ActionButton {
+                        if root.active-tab != 3 : ActionButton {
                             label: "Configurar";
-                            clicked => { root.active-tab = 2; }
+                            clicked => { root.active-tab = 3; }
                         }
 
                         if root.connected : ActionButton {
@@ -1229,6 +1306,8 @@ export component AppWindow inherits Window {
                     rescan-folder(id) => { root.rescan-folder-clicked(id); }
                     toggle-pause(id, paused) => { root.toggle-folder-pause-clicked(id, paused); }
                     edit-folder(id) => { root.edit-folder-clicked(id); }
+                    revert-folder(id) => { root.revert-folder-clicked(id); }
+                    override-folder(id) => { root.override-folder-clicked(id); }
                 }
             }
         }
@@ -1261,6 +1340,12 @@ export component AppWindow inherits Window {
                         if root.devices.length > 0 : ActionButton {
                             label: root.all-devices-paused ? "Retomar tudo" : "Pausar tudo";
                             clicked => { root.toggle-pause-all-clicked(); }
+                        }
+
+                        ActionButton {
+                            label: "Meu ID / QR";
+                            enabled: root.full-local-id-text != "";
+                            clicked => { root.show-qr-clicked(); }
                         }
 
                         ActionButton {
@@ -1378,8 +1463,169 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Main Content: Atividade e Logs
+        if root.active-tab == 2 : VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    ChoiceChip {
+                        label: "Alterações recentes (" + root.recent-changes.length + ")";
+                        selected: root.activity-subtab == 0;
+                        clicked => { root.activity-subtab = 0; }
+                    }
+                    ChoiceChip {
+                        label: "Logs do Syncthing (" + root.system-logs.length + ")";
+                        selected: root.activity-subtab == 1;
+                        clicked => { root.activity-subtab = 1; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton {
+                        label: "Limpar erros";
+                        enabled: root.connected;
+                        clicked => { root.clear-system-errors-clicked(); }
+                    }
+                    ActionButton {
+                        label: root.activity-loading ? "Carregando..." : "Atualizar";
+                        enabled: root.connected && !root.activity-loading;
+                        clicked => { root.load-activity-clicked(); }
+                    }
+                }
+            }
+
+            if root.activity-subtab == 0 : ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    padding-right: 6px;
+
+                    if root.recent-changes.length == 0 : Rectangle {
+                        height: 110px;
+                        border-radius: 10px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.connected
+                                    ? "Nenhuma alteração recente registrada nesta sessão."
+                                    : "Conecte ao Syncthing para visualizar a atividade.";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    for ch in root.recent-changes : Rectangle {
+                        border-radius: 8px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 3px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: space-between;
+
+                                Text {
+                                    text: ch.folder + " · " + ch.action;
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                }
+
+                                Text {
+                                    text: ch.time;
+                                    color: Theme.text-muted;
+                                    font-size: 11px;
+                                }
+                            }
+
+                            Text {
+                                text: ch.path;
+                                color: Theme.text;
+                                font-size: 12px;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.activity-subtab == 1 : ScrollView {
+                vertical-stretch: 1;
+
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 5px;
+                    padding-right: 6px;
+
+                    if root.system-logs.length == 0 : Rectangle {
+                        height: 110px;
+                        border-radius: 10px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.connected
+                                    ? "Nenhum log disponível."
+                                    : "Conecte ao Syncthing para visualizar os logs.";
+                                color: Theme.text-secondary;
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+
+                    for entry in root.system-logs : Rectangle {
+                        border-radius: 7px;
+                        background: Theme.surface;
+                        border-width: 1px;
+                        border-color: Theme.border;
+
+                        VerticalLayout {
+                            padding: 9px;
+                            spacing: 2px;
+
+                            Text {
+                                text: entry.when;
+                                color: Theme.text-muted;
+                                font-size: 10px;
+                            }
+
+                            Text {
+                                text: entry.message;
+                                color: Theme.text-secondary;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Main Content: Serviço e Conexão
-        if root.active-tab == 2 : ScrollView {
+        if root.active-tab == 3 : ScrollView {
             vertical-stretch: 1;
 
             VerticalLayout {
@@ -1638,7 +1884,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // Card 2.8: Limite de Banda
+                // Card 2.8: Opções do Syncthing (Identidade, Rede, Descoberta e Banda)
                 Rectangle {
                     border-radius: 10px;
                     background: Theme.surface;
@@ -1647,14 +1893,14 @@ export component AppWindow inherits Window {
 
                     VerticalLayout {
                         padding: 16px;
-                        spacing: 10px;
+                        spacing: 12px;
 
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: space-between;
 
                             Text {
-                                text: "Limite de Banda (Syncthing)";
+                                text: "Opções do Syncthing (Rede, Descoberta e Banda)";
                                 color: Theme.text;
                                 font-size: 15px;
                                 font-weight: 600;
@@ -1668,10 +1914,41 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Text {
-                            text: "Valores em KiB/s (use 0 para ilimitado).";
-                            color: Theme.text-secondary;
-                            font-size: 12px;
+                        // Local Device Name & QR
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Nome deste dispositivo";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                }
+                                LineEdit {
+                                    text <=> root.wizard-device-name;
+                                    placeholder-text: "Nome deste computador";
+                                    enabled: root.connected;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: end;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    ActionButton {
+                                        label: "Salvar nome";
+                                        enabled: root.connected;
+                                        clicked => { root.wizard-rename-device-clicked(); }
+                                    }
+                                    ActionButton {
+                                        label: "Meu ID / QR";
+                                        enabled: root.full-local-id-text != "";
+                                        clicked => { root.show-qr-clicked(); }
+                                    }
+                                }
+                            }
                         }
 
                         HorizontalLayout {
@@ -1681,7 +1958,7 @@ export component AppWindow inherits Window {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
                                 Text {
-                                    text: "Download máx. (KiB/s)";
+                                    text: "Download máx. (KiB/s, 0 = ilimitado)";
                                     color: Theme.text-secondary;
                                     font-size: 11px;
                                 }
@@ -1696,7 +1973,7 @@ export component AppWindow inherits Window {
                                 spacing: 4px;
                                 horizontal-stretch: 1;
                                 Text {
-                                    text: "Upload máx. (KiB/s)";
+                                    text: "Upload máx. (KiB/s, 0 = ilimitado)";
                                     color: Theme.text-secondary;
                                     font-size: 11px;
                                 }
@@ -1706,15 +1983,64 @@ export component AppWindow inherits Window {
                                     enabled: root.connected;
                                 }
                             }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 16px;
 
                             VerticalLayout {
-                                alignment: end;
-                                ActionButton {
-                                    label: "Aplicar limites";
-                                    primary: true;
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+
+                                CheckBox {
+                                    text: "Descoberta Global";
+                                    checked <=> root.opt-global-discovery;
                                     enabled: root.connected;
-                                    clicked => { root.save-bandwidth-clicked(); }
                                 }
+                                CheckBox {
+                                    text: "Descoberta Local (LAN)";
+                                    checked <=> root.opt-local-discovery;
+                                    enabled: root.connected;
+                                }
+                                CheckBox {
+                                    text: "Aplicar limite de banda na LAN";
+                                    checked <=> root.opt-limit-lan;
+                                    enabled: root.connected;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                horizontal-stretch: 1;
+
+                                CheckBox {
+                                    text: "Habilitar Relays";
+                                    checked <=> root.opt-relays;
+                                    enabled: root.connected;
+                                }
+                                CheckBox {
+                                    text: "Habilitar NAT Traversal (UPnP)";
+                                    checked <=> root.opt-nat;
+                                    enabled: root.connected;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
+                            ActionButton {
+                                label: "Aplicar opções";
+                                primary: true;
+                                enabled: root.connected;
+                                clicked => { root.save-syncthing-options-clicked(); }
+                            }
+
+                            ActionButton {
+                                label: "Reiniciar Syncthing (API)";
+                                enabled: root.connected;
+                                clicked => { root.restart-syncthing-api-clicked(); }
                             }
                         }
                     }
@@ -2243,7 +2569,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Edit Folder & Sharing Modal Overlay
+    // Edit Folder & Sharing / Versioning / .stignore Modal Overlay
     if root.show-edit-folder : Rectangle {
         x: 0px;
         y: 0px;
@@ -2259,8 +2585,8 @@ export component AppWindow inherits Window {
         }
 
         Rectangle {
-            width: Math.min(540px, parent.width - 32px);
-            height: Math.min(520px, parent.height - 32px);
+            width: Math.min(600px, parent.width - 32px);
+            height: Math.min(560px, parent.height - 32px);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 12px;
@@ -2290,86 +2616,272 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                VerticalLayout {
-                    spacing: 4px;
-                    Text {
-                        text: "Rótulo";
-                        color: Theme.text-secondary;
-                        font-size: 12px;
+                // Sub-tabs
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+
+                    ChoiceChip {
+                        label: "Geral e Compartilhamento";
+                        selected: root.edit-folder-tab == 0;
+                        clicked => { root.edit-folder-tab = 0; }
                     }
-                    LineEdit {
-                        text <=> root.edit-folder-label;
-                        placeholder-text: "Nome exibido da pasta";
+                    ChoiceChip {
+                        label: "Versionamento";
+                        selected: root.edit-folder-tab == 1;
+                        clicked => { root.edit-folder-tab = 1; }
+                    }
+                    ChoiceChip {
+                        label: "Ignorar (.stignore)";
+                        selected: root.edit-folder-tab == 2;
+                        clicked => { root.edit-folder-tab = 2; }
                     }
                 }
 
-                VerticalLayout {
-                    spacing: 5px;
+                // Sub-tab 0: General & Sharing
+                if root.edit-folder-tab == 0 : ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 11px;
+                        padding-right: 6px;
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text {
+                                text: "Rótulo";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+                            LineEdit {
+                                text <=> root.edit-folder-label;
+                                placeholder-text: "Nome exibido da pasta";
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 5px;
+                            Text {
+                                text: "Tipo de sincronização";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                ChoiceChip {
+                                    label: "Enviar e Receber";
+                                    selected: root.edit-folder-type == 0;
+                                    clicked => { root.edit-folder-type = 0; }
+                                }
+                                ChoiceChip {
+                                    label: "Somente Enviar";
+                                    selected: root.edit-folder-type == 1;
+                                    clicked => { root.edit-folder-type = 1; }
+                                }
+                                ChoiceChip {
+                                    label: "Somente Receber";
+                                    selected: root.edit-folder-type == 2;
+                                    clicked => { root.edit-folder-type = 2; }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 14px;
+
+                            VerticalLayout {
+                                alignment: center;
+                                CheckBox {
+                                    text: "Observar alterações (FS Watcher)";
+                                    checked <=> root.edit-folder-watcher;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 3px;
+                                width: 170px;
+                                Text {
+                                    text: "Rescan completo (seg.)";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                }
+                                LineEdit {
+                                    text <=> root.edit-folder-rescan-secs;
+                                    placeholder-text: "3600";
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            Text {
+                                text: "Compartilhar com dispositivos";
+                                color: Theme.text-secondary;
+                                font-size: 12px;
+                            }
+
+                            Rectangle {
+                                min-height: 90px;
+                                border-radius: 8px;
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                VerticalLayout {
+                                    padding: 10px;
+                                    alignment: start;
+                                    spacing: 8px;
+
+                                    if root.edit-folder-share-devices.length == 0 : Text {
+                                        text: "Nenhum dispositivo remoto cadastrado ainda.";
+                                        color: Theme.text-muted;
+                                        font-size: 12px;
+                                    }
+
+                                    for dev[idx] in root.edit-folder-share-devices : CheckBox {
+                                        text: dev.name + " (" + dev.short-id + ")";
+                                        checked: dev.shared;
+                                        toggled => {
+                                            root.edit-folder-toggle-share(idx, self.checked);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Sub-tab 1: File Versioning
+                if root.edit-folder-tab == 1 : VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: start;
+                    spacing: 12px;
+
                     Text {
-                        text: "Tipo de sincronização";
+                        text: "Mantém cópias de segurança em .stversions quando arquivos são alterados ou apagados em outro dispositivo.";
                         color: Theme.text-secondary;
                         font-size: 12px;
+                        wrap: word-wrap;
                     }
+
                     HorizontalLayout {
                         spacing: 6px;
                         alignment: start;
 
                         ChoiceChip {
-                            label: "Enviar e Receber";
-                            selected: root.edit-folder-type == 0;
-                            clicked => { root.edit-folder-type = 0; }
+                            label: "Nenhum";
+                            selected: root.edit-folder-versioning-type == 0;
+                            clicked => { root.edit-folder-versioning-type = 0; }
                         }
                         ChoiceChip {
-                            label: "Somente Enviar";
-                            selected: root.edit-folder-type == 1;
-                            clicked => { root.edit-folder-type = 1; }
+                            label: "Lixeira";
+                            selected: root.edit-folder-versioning-type == 1;
+                            clicked => {
+                                root.edit-folder-versioning-type = 1;
+                                if root.edit-folder-versioning-param == "" {
+                                    root.edit-folder-versioning-param = "30";
+                                }
+                            }
                         }
                         ChoiceChip {
-                            label: "Somente Receber";
-                            selected: root.edit-folder-type == 2;
-                            clicked => { root.edit-folder-type = 2; }
+                            label: "Simples";
+                            selected: root.edit-folder-versioning-type == 2;
+                            clicked => {
+                                root.edit-folder-versioning-type = 2;
+                                if root.edit-folder-versioning-param == "" || root.edit-folder-versioning-param == "0" {
+                                    root.edit-folder-versioning-param = "5";
+                                }
+                            }
+                        }
+                        ChoiceChip {
+                            label: "Escalonado";
+                            selected: root.edit-folder-versioning-type == 3;
+                            clicked => {
+                                root.edit-folder-versioning-type = 3;
+                                if root.edit-folder-versioning-param == "" || root.edit-folder-versioning-param == "0" {
+                                    root.edit-folder-versioning-param = "365";
+                                }
+                            }
+                        }
+                    }
+
+                    if root.edit-folder-versioning-type > 0 : VerticalLayout {
+                        spacing: 5px;
+                        width: 280px;
+
+                        Text {
+                            text: root.edit-folder-versioning-type == 1
+                                ? "Limpar lixeira após (dias, 0 = nunca)"
+                                : (root.edit-folder-versioning-type == 2
+                                    ? "Número de versões a manter"
+                                    : "Idade máxima das versões (dias, 0 = sem limite)");
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+
+                        LineEdit {
+                            text <=> root.edit-folder-versioning-param;
+                            placeholder-text: "30";
                         }
                     }
                 }
 
-                VerticalLayout {
-                    spacing: 6px;
+                // Sub-tab 2: .stignore Editor
+                if root.edit-folder-tab == 2 : VerticalLayout {
                     vertical-stretch: 1;
+                    spacing: 8px;
 
                     Text {
-                        text: "Compartilhar com dispositivos";
+                        text: "Um padrão por linha (salvo no arquivo .stignore da pasta).";
                         color: Theme.text-secondary;
                         font-size: 12px;
                     }
 
-                    Rectangle {
-                        vertical-stretch: 1;
-                        border-radius: 8px;
-                        background: Theme.surface-alt;
-                        border-width: 1px;
-                        border-color: Theme.border;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
 
-                        ScrollView {
-                            VerticalLayout {
-                                padding: 10px;
-                                alignment: start;
-                                spacing: 8px;
-
-                                if root.edit-folder-share-devices.length == 0 : Text {
-                                    text: "Nenhum dispositivo remoto cadastrado ainda.";
-                                    color: Theme.text-muted;
-                                    font-size: 12px;
-                                }
-
-                                for dev[idx] in root.edit-folder-share-devices : CheckBox {
-                                    text: dev.name + " (" + dev.short-id + ")";
-                                    checked: dev.shared;
-                                    toggled => {
-                                        root.edit-folder-toggle-share(idx, self.checked);
-                                    }
-                                }
+                        ActionButton {
+                            label: "+ node_modules";
+                            clicked => {
+                                root.edit-folder-ignores = root.edit-folder-ignores == ""
+                                    ? "node_modules"
+                                    : root.edit-folder-ignores + "\nnode_modules";
                             }
                         }
+                        ActionButton {
+                            label: "+ target/";
+                            clicked => {
+                                root.edit-folder-ignores = root.edit-folder-ignores == ""
+                                    ? "target/"
+                                    : root.edit-folder-ignores + "\ntarget/";
+                            }
+                        }
+                        ActionButton {
+                            label: "+ .git";
+                            clicked => {
+                                root.edit-folder-ignores = root.edit-folder-ignores == ""
+                                    ? ".git"
+                                    : root.edit-folder-ignores + "\n.git";
+                            }
+                        }
+                        ActionButton {
+                            label: "+ *.tmp";
+                            clicked => {
+                                root.edit-folder-ignores = root.edit-folder-ignores == ""
+                                    ? "*.tmp"
+                                    : root.edit-folder-ignores + "\n*.tmp";
+                            }
+                        }
+                    }
+
+                    TextEdit {
+                        vertical-stretch: 1;
+                        text <=> root.edit-folder-ignores;
                     }
                 }
 
@@ -2512,6 +3024,77 @@ export component AppWindow inherits Window {
                             label: "Copiar ID";
                             clicked => { root.copy-text-clicked(root.edit-device-id); }
                         }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: "Endereços (use 'dynamic' ou tcp://ip:22000 separados por vírgula)";
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                    LineEdit {
+                        text <=> root.edit-device-addresses;
+                        placeholder-text: "dynamic";
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 5px;
+                    Text {
+                        text: "Compressão";
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+
+                        ChoiceChip {
+                            label: "Metadados";
+                            selected: root.edit-device-compression == 0;
+                            clicked => { root.edit-device-compression = 0; }
+                        }
+                        ChoiceChip {
+                            label: "Sempre";
+                            selected: root.edit-device-compression == 1;
+                            clicked => { root.edit-device-compression = 1; }
+                        }
+                        ChoiceChip {
+                            label: "Nunca";
+                            selected: root.edit-device-compression == 2;
+                            clicked => { root.edit-device-compression = 2; }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 2px;
+                    CheckBox {
+                        text: "Aceitar pastas automaticamente";
+                        checked <=> root.edit-device-auto-accept;
+                    }
+                    Text {
+                        text: "Aceita novas pastas compartilhadas por este dispositivo sem pedir confirmação.";
+                        color: Theme.text-muted;
+                        font-size: 10px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 2px;
+                    CheckBox {
+                        text: "Introdutor";
+                        checked <=> root.edit-device-introducer;
+                    }
+                    Text {
+                        text: "Adiciona automaticamente outros dispositivos apresentados por este par.";
+                        color: Theme.text-muted;
+                        font-size: 10px;
+                        wrap: word-wrap;
                     }
                 }
 
@@ -2703,6 +3286,94 @@ export component AppWindow inherits Window {
                         label: "Aceitar e Sincronizar";
                         primary: true;
                         clicked => { root.confirm-accept-folder-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // My Device ID & QR Code Modal Overlay
+    if root.show-qr-modal : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => { root.show-qr-modal = false; }
+        }
+
+        Rectangle {
+            width: Math.min(460px, parent.width - 32px);
+            height: qr-modal-layout.preferred-height;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            TouchArea {}
+
+            qr-modal-layout := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    text: "ID deste Dispositivo";
+                    color: Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "Escaneie com o Syncthing no celular ou copie o ID abaixo para parear outro computador.";
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Rectangle {
+                        width: 236px;
+                        height: 236px;
+                        border-radius: 10px;
+                        background: #ffffff;
+
+                        Image {
+                            source: root.qr-image;
+                            width: 220px;
+                            height: 220px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            image-rendering: pixelated;
+                        }
+                    }
+                }
+
+                LineEdit {
+                    text: root.full-local-id-text;
+                    read-only: true;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    ActionButton {
+                        label: "Copiar ID";
+                        primary: true;
+                        clicked => { root.copy-local-id-clicked(); }
+                    }
+
+                    ActionButton {
+                        label: "Fechar";
+                        clicked => { root.show-qr-modal = false; }
                     }
                 }
             }

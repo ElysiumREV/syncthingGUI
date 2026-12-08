@@ -4,6 +4,7 @@ mod config;
 mod format;
 mod instance;
 mod notify;
+mod qr;
 mod service;
 mod syncthing;
 mod tray;
@@ -17,6 +18,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use syncthing::SyncthingOptions;
 use tray::{TrayAction, TrayController};
 use worker::{spawn_worker, WorkerCommand};
 
@@ -248,7 +250,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let tx = tx.clone();
         let ui_weak = ui.as_weak();
-        ui.on_save_bandwidth_clicked(move || {
+        ui.on_save_syncthing_options_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 let recv = ui
                     .get_settings_max_recv_kbps()
@@ -262,10 +264,63 @@ fn main() -> Result<(), slint::PlatformError> {
                     .parse::<i64>()
                     .unwrap_or(0)
                     .max(0);
-                let _ = tx.send(WorkerCommand::SetBandwidthLimits {
+                let _ = tx.send(WorkerCommand::UpdateOptions(SyncthingOptions {
                     max_recv_kbps: recv,
                     max_send_kbps: send,
-                });
+                    limit_bandwidth_in_lan: ui.get_opt_limit_lan(),
+                    global_announce_enabled: ui.get_opt_global_discovery(),
+                    local_announce_enabled: ui.get_opt_local_discovery(),
+                    relays_enabled: ui.get_opt_relays(),
+                    nat_enabled: ui.get_opt_nat(),
+                }));
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_restart_syncthing_api_clicked(move || {
+            let _ = tx.send(WorkerCommand::RestartSyncthingApi);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_clear_system_errors_clicked(move || {
+            let _ = tx.send(WorkerCommand::ClearSystemErrors);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_load_activity_clicked(move || {
+            let _ = tx.send(WorkerCommand::LoadActivity);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_revert_folder_clicked(move |id| {
+            let _ = tx.send(WorkerCommand::RevertFolder(id.to_string()));
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_override_folder_clicked(move |id| {
+            let _ = tx.send(WorkerCommand::OverrideFolder(id.to_string()));
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_show_qr_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let full_id = ui.get_full_local_id_text().to_string();
+                if let Some(img) = qr::render_qr_image(&full_id) {
+                    ui.set_qr_image(img);
+                    ui.set_show_qr_modal(true);
+                }
             }
         });
     }
@@ -383,11 +438,21 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                 }
+                let rescan_interval_s = ui
+                    .get_edit_folder_rescan_secs()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(3600);
                 let _ = tx.send(WorkerCommand::UpdateFolder {
                     id: ui.get_edit_folder_id().to_string(),
                     label: ui.get_edit_folder_label().to_string(),
                     folder_type_idx: ui.get_edit_folder_type(),
                     shared_device_ids,
+                    fs_watcher_enabled: ui.get_edit_folder_watcher(),
+                    rescan_interval_s,
+                    versioning_type_idx: ui.get_edit_folder_versioning_type(),
+                    versioning_param: ui.get_edit_folder_versioning_param().to_string(),
+                    ignores_text: ui.get_edit_folder_ignores().to_string(),
                 });
             }
         });
@@ -406,14 +471,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Edit & remove device callbacks
     {
-        let ui_weak = ui.as_weak();
-        ui.on_edit_device_clicked(move |id, name| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_edit_device_id(id);
-                ui.set_edit_device_name(name);
-                ui.set_confirm_delete_device(false);
-                ui.set_show_edit_device(true);
-            }
+        let tx = tx.clone();
+        ui.on_edit_device_clicked(move |id, _name| {
+            let _ = tx.send(WorkerCommand::OpenEditDevice(id.to_string()));
         });
     }
 
@@ -422,9 +482,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_save_edit_device_clicked(move || {
             if let Some(ui) = ui_weak.upgrade() {
-                let _ = tx.send(WorkerCommand::RenameDevice {
+                let _ = tx.send(WorkerCommand::UpdateDevice {
                     id: ui.get_edit_device_id().to_string(),
                     name: ui.get_edit_device_name().to_string(),
+                    addresses_csv: ui.get_edit_device_addresses().to_string(),
+                    compression_idx: ui.get_edit_device_compression(),
+                    auto_accept_folders: ui.get_edit_device_auto_accept(),
+                    introducer: ui.get_edit_device_introducer(),
                 });
             }
         });

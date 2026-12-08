@@ -48,6 +48,19 @@ pub fn short_device_id(id: &str) -> String {
     id.split('-').next().unwrap_or(id).chars().take(7).collect()
 }
 
+pub fn format_iso_timestamp(iso: &str) -> String {
+    let trimmed = iso.trim();
+    if trimmed.is_empty() || trimmed.starts_with("1970-01-01") || trimmed.starts_with("0001-01-01") {
+        return "Nunca".to_string();
+    }
+    // Typical Syncthing RFC3339: "2026-12-08T12:45:10.123456-03:00" -> "2026-12-08 12:45:10"
+    if let Some((date, rest)) = trimmed.split_once('T') {
+        let time: String = rest.chars().take(8).collect();
+        return format!("{date} {time}");
+    }
+    trimmed.to_string()
+}
+
 pub fn translate_folder_type(folder_type: &str) -> &'static str {
     match folder_type {
         "sendreceive" => "Enviar e Receber",
