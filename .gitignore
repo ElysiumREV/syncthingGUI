@@ -3,6 +3,11 @@
 **/*.rs.bk
 *.pdb
 
+# Arch Linux makepkg artifacts
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.*
+
 # Editors and IDEs
 .vscode/
 .idea/

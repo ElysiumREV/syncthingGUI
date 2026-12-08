@@ -1,0 +1,37 @@
+# Maintainer: ElysiumREV
+pkgname=syncthing-gui
+pkgver=0.1.0.alpha.2
+pkgrel=1
+pkgdesc="Interface gráfica leve em Rust e Slint para o Syncthing"
+arch=('x86_64')
+url="https://github.com/ElysiumREV/syncthingGUI"
+license=('GPL-3.0-or-later')
+depends=('fontconfig' 'openssl' 'hicolor-icon-theme')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+    'syncthing: serviço de sincronização local (systemd --user)'
+    'wl-clipboard: copiar ID de dispositivo no Wayland'
+    'libnotify: notificações desktop (notify-send)'
+    'xdg-desktop-portal: seletor nativo de pastas'
+)
+options=('!lto')
+
+build() {
+    cd "$startdir/../.."
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --release --locked
+}
+
+check() {
+    cd "$startdir/../.."
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --locked
+}
+
+package() {
+    local _root="$startdir/../.."
+    install -Dm755 "$srcdir/target/release/syncthing-gui" "$pkgdir/usr/bin/syncthing-gui"
+    install -Dm644 "$_root/assets/syncthing-gui.desktop" "$pkgdir/usr/share/applications/syncthing-gui.desktop"
+    install -Dm644 "$_root/assets/syncthing-gui.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/syncthing-gui.svg"
+    install -Dm644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
