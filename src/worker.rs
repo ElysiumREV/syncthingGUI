@@ -17,10 +17,11 @@ use slint::{ModelRc, SharedString, VecModel, Weak};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -165,14 +166,38 @@ impl NotificationTracker {
     }
 }
 
+#[derive(Default)]
+struct UiDiffCache {
+    connected: Option<bool>,
+    version: String,
+    local_id: String,
+    full_id: String,
+    uptime: String,
+    down_rate: String,
+    up_rate: String,
+    total_traffic: String,
+    bandwidth_summary: String,
+    connected_devices: i32,
+    all_devices_paused: bool,
+    folders: Vec<FolderItem>,
+    devices: Vec<DeviceItem>,
+    pending_devices: Vec<PendingDeviceItem>,
+    pending_folders: Vec<PendingFolderItem>,
+}
+
 struct WorkerState {
     settings: AppSettings,
     client: SyncthingClient,
     prev_sample: Option<RateSample>,
     last_snapshot: Option<SyncthingSnapshot>,
+    cached_version: Option<String>,
+    last_service_status: Option<ServiceStatus>,
+    last_service_check: Option<Instant>,
+    ui_cache: UiDiffCache,
     bandwidth_synced_once: bool,
     notifier: NotificationTracker,
     tray: Arc<TrayController>,
+    window_visible: Arc<AtomicBool>,
 }
 
 pub fn spawn_worker(
@@ -180,11 +205,19 @@ pub fn spawn_worker(
     initial_settings: AppSettings,
     initial_notice: Option<String>,
     tray: Arc<TrayController>,
+    window_visible: Arc<AtomicBool>,
 ) -> (Sender<WorkerCommand>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
     let handle = thread::spawn(move || {
-        worker_loop(ui_weak, rx, initial_settings, initial_notice, tray);
+        worker_loop(
+            ui_weak,
+            rx,
+            initial_settings,
+            initial_notice,
+            tray,
+            window_visible,
+        );
     });
 
     (tx, handle)
@@ -196,6 +229,7 @@ fn worker_loop(
     initial_settings: AppSettings,
     initial_notice: Option<String>,
     tray: Arc<TrayController>,
+    window_visible: Arc<AtomicBool>,
 ) {
     let client = SyncthingClient::new(&initial_settings);
     let mut state = WorkerState {
@@ -203,30 +237,41 @@ fn worker_loop(
         client,
         prev_sample: None,
         last_snapshot: None,
+        cached_version: None,
+        last_service_status: None,
+        last_service_check: None,
+        ui_cache: UiDiffCache::default(),
         bandwidth_synced_once: false,
         notifier: NotificationTracker::default(),
         tray,
+        window_visible,
     };
 
     if let Some(notice) = initial_notice {
         push_notice(&ui_weak, notice);
     }
 
-    push_env_check(&ui_weak, service::check_environment());
-    poll_once(&ui_weak, &mut state);
+    push_env_check(&ui_weak, &mut state, service::check_environment());
+    poll_once(&ui_weak, &mut state, true);
 
     loop {
-        let wait = Duration::from_secs(state.settings.poll_interval_secs.clamp(1, 60));
+        let base_secs = state.settings.poll_interval_secs.clamp(1, 60);
+        let effective_secs = if state.window_visible.load(Ordering::Relaxed) {
+            base_secs
+        } else {
+            base_secs.saturating_mul(4).clamp(8, 60)
+        };
+        let wait = Duration::from_secs(effective_secs);
         match rx.recv_timeout(wait) {
             Ok(cmd) => match cmd {
                 WorkerCommand::Shutdown => break,
                 WorkerCommand::RefreshNow => {
-                    poll_once(&ui_weak, &mut state);
+                    poll_once(&ui_weak, &mut state, true);
                 }
                 WorkerCommand::RescanFolder(id) => match state.client.rescan_folder(&id) {
                     Ok(()) => {
                         push_notice(&ui_weak, "Escaneamento iniciado.".to_string());
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -236,21 +281,21 @@ fn worker_loop(
                             &ui_weak,
                             "Escaneamento de todas as pastas iniciado.".to_string(),
                         );
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
                 WorkerCommand::PauseAllDevices => match state.client.pause_all_devices() {
                     Ok(()) => {
                         push_notice(&ui_weak, "Todos os dispositivos pausados.".to_string());
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
                 WorkerCommand::ResumeAllDevices => match state.client.resume_all_devices() {
                     Ok(()) => {
                         push_notice(&ui_weak, "Todos os dispositivos retomados.".to_string());
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -264,7 +309,7 @@ fn worker_loop(
                     Ok(()) => {
                         state.bandwidth_synced_once = false;
                         push_notice(&ui_weak, "Limites de banda atualizados.".to_string());
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -290,7 +335,7 @@ fn worker_loop(
                                 "Pasta retomada."
                             };
                             push_notice(&ui_weak, msg.to_string());
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -304,7 +349,7 @@ fn worker_loop(
                                 "Dispositivo retomado."
                             };
                             push_notice(&ui_weak, msg.to_string());
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -322,7 +367,7 @@ fn worker_loop(
                         Err(err) => push_error(&ui_weak, err),
                     }
                     sync_settings_to_ui(&ui_weak, &state.settings);
-                    poll_once(&ui_weak, &mut state);
+                    poll_once(&ui_weak, &mut state, false);
                 }
                 WorkerCommand::AutoDetectConfig => {
                     if let Some(discovered) = discover_syncthing_config() {
@@ -337,7 +382,7 @@ fn worker_loop(
                             &ui_weak,
                             format!("Detectado em {}", discovered.source_path.display()),
                         );
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     } else {
                         push_error(
                             &ui_weak,
@@ -351,7 +396,7 @@ fn worker_loop(
                     match service::start_syncthing_daemon() {
                         Ok(()) => {
                             push_notice(&ui_weak, "Syncthing iniciado. Conectando...".to_string());
-                            push_service_status(&ui_weak, service::query_status());
+                            push_service_status(&ui_weak, &mut state, service::query_status());
                             thread::sleep(Duration::from_millis(800));
                             if state.settings.api_key.trim().is_empty() {
                                 if let Some(discovered) = discover_syncthing_config() {
@@ -362,11 +407,11 @@ fn worker_loop(
                                     sync_settings_to_ui(&ui_weak, &state.settings);
                                 }
                             }
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, true);
                         }
                         Err(err) => {
                             push_error(&ui_weak, err);
-                            push_service_status(&ui_weak, service::query_status());
+                            push_service_status(&ui_weak, &mut state, service::query_status());
                         }
                     }
                     set_service_busy(&ui_weak, false);
@@ -376,15 +421,16 @@ fn worker_loop(
                     match service::stop_service() {
                         Ok(()) => {
                             state.prev_sample = None;
+                            state.cached_version = None;
                             push_notice(
                                 &ui_weak,
                                 "Serviço syncthing parado via systemd.".to_string(),
                             );
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, true);
                         }
                         Err(err) => {
                             push_error(&ui_weak, err);
-                            push_service_status(&ui_weak, service::query_status());
+                            push_service_status(&ui_weak, &mut state, service::query_status());
                         }
                     }
                     set_service_busy(&ui_weak, false);
@@ -394,17 +440,18 @@ fn worker_loop(
                     match service::restart_service() {
                         Ok(()) => {
                             state.prev_sample = None;
+                            state.cached_version = None;
                             push_notice(
                                 &ui_weak,
                                 "Serviço syncthing reiniciado via systemd.".to_string(),
                             );
-                            push_service_status(&ui_weak, service::query_status());
+                            push_service_status(&ui_weak, &mut state, service::query_status());
                             thread::sleep(Duration::from_millis(800));
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, true);
                         }
                         Err(err) => {
                             push_error(&ui_weak, err);
-                            push_service_status(&ui_weak, service::query_status());
+                            push_service_status(&ui_weak, &mut state, service::query_status());
                         }
                     }
                     set_service_busy(&ui_weak, false);
@@ -422,7 +469,7 @@ fn worker_loop(
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
-                    push_service_status(&ui_weak, service::query_status());
+                    push_service_status(&ui_weak, &mut state, service::query_status());
                     set_service_busy(&ui_weak, false);
                 }
                 WorkerCommand::SaveCloseBehavior(behavior) => {
@@ -446,8 +493,8 @@ fn worker_loop(
                     Err(err) => push_error(&ui_weak, err),
                 },
                 WorkerCommand::CheckEnvironment => {
-                    push_env_check(&ui_weak, service::check_environment());
-                    poll_once(&ui_weak, &mut state);
+                    push_env_check(&ui_weak, &mut state, service::check_environment());
+                    poll_once(&ui_weak, &mut state, true);
                 }
                 WorkerCommand::RunInitialSetup { enable_autostart } => {
                     run_initial_setup(&ui_weak, &mut state, enable_autostart);
@@ -460,7 +507,7 @@ fn worker_loop(
                                 format!("Nome deste dispositivo atualizado para \"{new_name}\".");
                             set_wizard_feedback(&ui_weak, msg.clone(), String::new());
                             push_notice(&ui_weak, msg);
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => {
                             set_wizard_feedback(&ui_weak, String::new(), err.clone());
@@ -488,7 +535,7 @@ fn worker_loop(
                                 ui.set_new_folder_label("".into());
                                 ui.set_show_add_folder(false);
                             });
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => {
                             set_wizard_feedback(&ui_weak, String::new(), err.clone());
@@ -545,7 +592,7 @@ fn worker_loop(
                                 ui.set_show_edit_folder(false);
                                 ui.set_confirm_delete_folder(false);
                             });
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -561,7 +608,7 @@ fn worker_loop(
                             ui.set_show_edit_folder(false);
                             ui.set_confirm_delete_folder(false);
                         });
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -589,7 +636,7 @@ fn worker_loop(
                                 ui.set_new_device_name("".into());
                                 ui.set_show_add_device(false);
                             });
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => {
                             set_wizard_feedback(&ui_weak, String::new(), err.clone());
@@ -608,7 +655,7 @@ fn worker_loop(
                                 ui.set_show_edit_device(false);
                                 ui.set_confirm_delete_device(false);
                             });
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -620,7 +667,7 @@ fn worker_loop(
                             ui.set_show_edit_device(false);
                             ui.set_confirm_delete_device(false);
                         });
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -631,7 +678,7 @@ fn worker_loop(
                                 &ui_weak,
                                 format!("Dispositivo \"{name}\" aceito e adicionado!"),
                             );
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -640,7 +687,7 @@ fn worker_loop(
                     match state.client.dismiss_pending_device(&id) {
                         Ok(()) => {
                             push_notice(&ui_weak, "Solicitação de dispositivo recusada.".to_string());
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -668,7 +715,7 @@ fn worker_loop(
                             let _ = ui_weak.upgrade_in_event_loop(|ui| {
                                 ui.set_show_accept_folder(false);
                             });
-                            poll_once(&ui_weak, &mut state);
+                            poll_once(&ui_weak, &mut state, false);
                         }
                         Err(err) => push_error(&ui_weak, err),
                     }
@@ -682,7 +729,7 @@ fn worker_loop(
                             &ui_weak,
                             "Convite de pasta compartilhada recusado.".to_string(),
                         );
-                        poll_once(&ui_weak, &mut state);
+                        poll_once(&ui_weak, &mut state, false);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -692,7 +739,7 @@ fn worker_loop(
                     let _ = ui_weak.upgrade_in_event_loop(|ui| {
                         ui.set_show_setup_wizard(false);
                     });
-                    poll_once(&ui_weak, &mut state);
+                    poll_once(&ui_weak, &mut state, false);
                 }
                 WorkerCommand::StopSyncthingAndExit => {
                     let svc = service::query_status();
@@ -709,7 +756,7 @@ fn worker_loop(
                 }
             },
             Err(RecvTimeoutError::Timeout) => {
-                poll_once(&ui_weak, &mut state);
+                poll_once(&ui_weak, &mut state, false);
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -725,7 +772,7 @@ fn run_initial_setup(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, enable_
     );
 
     let mut env = service::check_environment();
-    push_env_check(ui_weak, env.clone());
+    push_env_check(ui_weak, state, env.clone());
 
     if !env.binary_installed {
         set_wizard_feedback(
@@ -772,7 +819,10 @@ fn run_initial_setup(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, enable_
         }
     }
 
-    let already_connected = state.client.fetch_snapshot(None).is_ok();
+    let already_connected = state
+        .client
+        .fetch_snapshot(None, state.cached_version.as_deref())
+        .is_ok();
     if !already_connected {
         set_wizard_feedback(
             ui_weak,
@@ -804,20 +854,24 @@ fn run_initial_setup(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, enable_
                 sync_settings_to_ui(ui_weak, &state.settings);
             }
         }
-        if let Ok((snapshot, sample)) = state.client.fetch_snapshot(state.prev_sample.as_ref()) {
+        if let Ok((snapshot, sample)) = state
+            .client
+            .fetch_snapshot(state.prev_sample.as_ref(), state.cached_version.as_deref())
+        {
             let svc = service::query_status();
+            state.cached_version = Some(snapshot.version.clone());
             state.prev_sample = Some(sample);
             state.last_snapshot = Some(snapshot.clone());
             update_tray_from_snapshot(&state.tray, &snapshot, &svc);
             let sync_bw = !state.bandwidth_synced_once;
             state.bandwidth_synced_once = true;
-            apply_snapshot(ui_weak, snapshot, sync_bw);
+            apply_snapshot(ui_weak, &mut state.ui_cache, snapshot, sync_bw);
             connected_ok = true;
             break;
         }
     }
 
-    push_env_check(ui_weak, service::check_environment());
+    push_env_check(ui_weak, state, service::check_environment());
 
     if connected_ok {
         set_wizard_feedback(
@@ -841,12 +895,30 @@ fn run_initial_setup(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, enable_
     set_wizard_busy(ui_weak, false);
 }
 
-fn poll_once(ui_weak: &Weak<AppWindow>, state: &mut WorkerState) {
-    let svc_status = service::query_status();
-    push_service_status(ui_weak, svc_status.clone());
+fn poll_once(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, force_service_check: bool) {
+    let was_connected = state.ui_cache.connected.unwrap_or(false);
+    let service_stale = state
+        .last_service_check
+        .map(|t| t.elapsed() >= Duration::from_secs(15))
+        .unwrap_or(true);
 
-    match state.client.fetch_snapshot(state.prev_sample.as_ref()) {
+    let svc_status = if force_service_check || !was_connected || service_stale {
+        let status = service::query_status();
+        state.last_service_check = Some(Instant::now());
+        push_service_status(ui_weak, state, status.clone());
+        status
+    } else {
+        state.last_service_status.clone().unwrap_or_default()
+    };
+
+    match state
+        .client
+        .fetch_snapshot(state.prev_sample.as_ref(), state.cached_version.as_deref())
+    {
         Ok((snapshot, sample)) => {
+            if !snapshot.version.is_empty() {
+                state.cached_version = Some(snapshot.version.clone());
+            }
             state.prev_sample = Some(sample);
             state
                 .notifier
@@ -855,24 +927,47 @@ fn poll_once(ui_weak: &Weak<AppWindow>, state: &mut WorkerState) {
             state.last_snapshot = Some(snapshot.clone());
             let sync_bw = !state.bandwidth_synced_once;
             state.bandwidth_synced_once = true;
-            apply_snapshot(ui_weak, snapshot, sync_bw);
+            apply_snapshot(ui_weak, &mut state.ui_cache, snapshot, sync_bw);
         }
         Err(err) => {
             state.prev_sample = None;
+            state.cached_version = None;
+            let svc_now = if !force_service_check && was_connected {
+                let status = service::query_status();
+                state.last_service_check = Some(Instant::now());
+                push_service_status(ui_weak, state, status.clone());
+                status
+            } else {
+                svc_status
+            };
             state.tray.update(TrayState {
                 status: TrayStatus::Offline,
                 summary: "Syncthing · Offline".to_string(),
                 connected: false,
                 all_paused: false,
-                service_available: svc_status.available,
-                service_active: svc_status.active,
+                service_available: svc_now.available,
+                service_active: svc_now.active,
             });
-            let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-                ui.set_connected(false);
-                ui.set_down_rate_text("0 B/s".into());
-                ui.set_up_rate_text("0 B/s".into());
-                ui.set_banner_error(err.into());
-            });
+            let changed_to_offline = state.ui_cache.connected != Some(false);
+            state.ui_cache.connected = Some(false);
+            state.ui_cache.down_rate = "0 B/s".to_string();
+            state.ui_cache.up_rate = "0 B/s".to_string();
+            if changed_to_offline || state.window_visible.load(Ordering::Relaxed) {
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    if ui.get_connected() {
+                        ui.set_connected(false);
+                    }
+                    if ui.get_down_rate_text() != "0 B/s" {
+                        ui.set_down_rate_text("0 B/s".into());
+                    }
+                    if ui.get_up_rate_text() != "0 B/s" {
+                        ui.set_up_rate_text("0 B/s".into());
+                    }
+                    if ui.get_banner_error().as_str() != err {
+                        ui.set_banner_error(err.into());
+                    }
+                });
+            }
         }
     }
 }
@@ -995,14 +1090,15 @@ fn load_and_push_folder_details(ui_weak: &Weak<AppWindow>, state: &WorkerState, 
     }
 }
 
-fn push_env_check(ui_weak: &Weak<AppWindow>, env: EnvironmentCheck) {
+fn push_env_check(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, env: EnvironmentCheck) {
     let binary_ok = env.binary_installed;
     let binary_ver = env.binary_version;
     let config_ok = env.config_exists;
     let config_path = env.config_path;
     let hint = service::install_hint_text().to_string();
 
-    push_service_status(ui_weak, env.service);
+    state.last_service_check = Some(Instant::now());
+    push_service_status(ui_weak, state, env.service);
 
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         ui.set_env_binary_ok(binary_ok);
@@ -1013,7 +1109,12 @@ fn push_env_check(ui_weak: &Weak<AppWindow>, env: EnvironmentCheck) {
     });
 }
 
-fn push_service_status(ui_weak: &Weak<AppWindow>, status: ServiceStatus) {
+fn push_service_status(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, status: ServiceStatus) {
+    if state.last_service_status.as_ref() == Some(&status) {
+        return;
+    }
+    state.last_service_status = Some(status.clone());
+
     let available = status.available;
     let active = status.active;
     let enabled = status.enabled;
@@ -1046,7 +1147,12 @@ fn set_wizard_feedback(ui_weak: &Weak<AppWindow>, info: String, error: String) {
     });
 }
 
-fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot, sync_bw_inputs: bool) {
+fn apply_snapshot(
+    ui_weak: &Weak<AppWindow>,
+    cache: &mut UiDiffCache,
+    snapshot: SyncthingSnapshot,
+    sync_bw_inputs: bool,
+) {
     let connected_devices = snapshot.devices.iter().filter(|d| d.connected).count() as i32;
     let all_devices_paused =
         !snapshot.devices.is_empty() && snapshot.devices.iter().all(|d| d.paused);
@@ -1210,33 +1316,141 @@ fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot, sync_b
         })
         .collect();
 
+    let was_disconnected = cache.connected != Some(true);
+    let version_changed = cache.version != version;
+    let local_id_changed = cache.local_id != local_id;
+    let full_id_changed = cache.full_id != full_id;
+    let uptime_changed = cache.uptime != uptime;
+    let down_changed = cache.down_rate != down_rate;
+    let up_changed = cache.up_rate != up_rate;
+    let traffic_changed = cache.total_traffic != total_traffic;
+    let bw_changed = cache.bandwidth_summary != bw_summary;
+    let connected_devs_changed = cache.connected_devices != connected_devices;
+    let all_paused_changed = cache.all_devices_paused != all_devices_paused;
+    let folders_changed = cache.folders != folder_items;
+    let devices_changed = cache.devices != device_items;
+    let pending_devs_changed = cache.pending_devices != pending_device_items;
+    let pending_folders_changed = cache.pending_folders != pending_folder_items;
+    let has_sys_error = !sys_error.is_empty();
+
+    let any_changed = was_disconnected
+        || version_changed
+        || local_id_changed
+        || full_id_changed
+        || uptime_changed
+        || down_changed
+        || up_changed
+        || traffic_changed
+        || bw_changed
+        || sync_bw_inputs
+        || connected_devs_changed
+        || all_paused_changed
+        || folders_changed
+        || devices_changed
+        || pending_devs_changed
+        || pending_folders_changed
+        || has_sys_error;
+
+    if !any_changed {
+        return;
+    }
+
+    cache.connected = Some(true);
+    if version_changed {
+        cache.version = version.clone();
+    }
+    if local_id_changed {
+        cache.local_id = local_id.clone();
+    }
+    if full_id_changed {
+        cache.full_id = full_id.clone();
+    }
+    if uptime_changed {
+        cache.uptime = uptime.clone();
+    }
+    if down_changed {
+        cache.down_rate = down_rate.clone();
+    }
+    if up_changed {
+        cache.up_rate = up_rate.clone();
+    }
+    if traffic_changed {
+        cache.total_traffic = total_traffic.clone();
+    }
+    if bw_changed {
+        cache.bandwidth_summary = bw_summary.clone();
+    }
+    cache.connected_devices = connected_devices;
+    cache.all_devices_paused = all_devices_paused;
+    if folders_changed {
+        cache.folders = folder_items.clone();
+    }
+    if devices_changed {
+        cache.devices = device_items.clone();
+    }
+    if pending_devs_changed {
+        cache.pending_devices = pending_device_items.clone();
+    }
+    if pending_folders_changed {
+        cache.pending_folders = pending_folder_items.clone();
+    }
+
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-        let was_disconnected = !ui.get_connected();
-        ui.set_connected(true);
-        ui.set_version_text(version.into());
-        ui.set_local_id_text(local_id.into());
-        ui.set_full_local_id_text(full_id.into());
+        if was_disconnected {
+            ui.set_connected(true);
+        }
+        if version_changed {
+            ui.set_version_text(version.into());
+        }
+        if local_id_changed {
+            ui.set_local_id_text(local_id.into());
+        }
+        if full_id_changed {
+            ui.set_full_local_id_text(full_id.into());
+        }
         if ui.get_wizard_device_name().is_empty() && !my_device_name.is_empty() {
             ui.set_wizard_device_name(my_device_name.into());
         }
-        ui.set_uptime_text(uptime.into());
-        ui.set_down_rate_text(down_rate.into());
-        ui.set_up_rate_text(up_rate.into());
-        ui.set_total_traffic_text(total_traffic.into());
-        if !sys_error.is_empty() || was_disconnected {
+        if uptime_changed {
+            ui.set_uptime_text(uptime.into());
+        }
+        if down_changed {
+            ui.set_down_rate_text(down_rate.into());
+        }
+        if up_changed {
+            ui.set_up_rate_text(up_rate.into());
+        }
+        if traffic_changed {
+            ui.set_total_traffic_text(total_traffic.into());
+        }
+        if has_sys_error || was_disconnected {
             ui.set_banner_error(sys_error.into());
         }
-        ui.set_connected_devices_count(connected_devices);
-        ui.set_all_devices_paused(all_devices_paused);
-        ui.set_bandwidth_summary_text(bw_summary.into());
+        if connected_devs_changed {
+            ui.set_connected_devices_count(connected_devices);
+        }
+        if all_paused_changed {
+            ui.set_all_devices_paused(all_devices_paused);
+        }
+        if bw_changed {
+            ui.set_bandwidth_summary_text(bw_summary.into());
+        }
         if sync_bw_inputs {
             ui.set_settings_max_recv_kbps(max_recv.to_string().into());
             ui.set_settings_max_send_kbps(max_send.to_string().into());
         }
-        ui.set_folders(ModelRc::from(Rc::new(VecModel::from(folder_items))));
-        ui.set_devices(ModelRc::from(Rc::new(VecModel::from(device_items))));
-        ui.set_pending_devices(ModelRc::from(Rc::new(VecModel::from(pending_device_items))));
-        ui.set_pending_folders(ModelRc::from(Rc::new(VecModel::from(pending_folder_items))));
+        if folders_changed {
+            ui.set_folders(ModelRc::from(Rc::new(VecModel::from(folder_items))));
+        }
+        if devices_changed {
+            ui.set_devices(ModelRc::from(Rc::new(VecModel::from(device_items))));
+        }
+        if pending_devs_changed {
+            ui.set_pending_devices(ModelRc::from(Rc::new(VecModel::from(pending_device_items))));
+        }
+        if pending_folders_changed {
+            ui.set_pending_folders(ModelRc::from(Rc::new(VecModel::from(pending_folder_items))));
+        }
     });
 }
 

@@ -198,9 +198,16 @@ impl SyncthingClient {
     pub fn fetch_snapshot(
         &self,
         prev_sample: Option<&RateSample>,
+        cached_version: Option<&str>,
     ) -> Result<(SyncthingSnapshot, RateSample), String> {
         let status: ApiSystemStatus = self.get_json("/rest/system/status")?;
-        let version: ApiSystemVersion = self.get_json("/rest/system/version").unwrap_or_default();
+        let version = match cached_version {
+            Some(v) if !v.is_empty() => v.to_string(),
+            _ => self
+                .get_json::<ApiSystemVersion>("/rest/system/version")
+                .unwrap_or_default()
+                .version,
+        };
         let config_folders: Vec<ApiConfigFolder> = self.get_json("/rest/config/folders")?;
         let config_devices: Vec<ApiConfigDevice> = self.get_json("/rest/config/devices")?;
         let connections: ApiConnectionsResponse = self.get_json("/rest/system/connections")?;
@@ -389,7 +396,7 @@ impl SyncthingClient {
             SyncthingSnapshot {
                 my_id: status.my_id,
                 my_device_name,
-                version: version.version,
+                version,
                 uptime_secs: status.uptime,
                 down_rate_bps,
                 up_rate_bps,

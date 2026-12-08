@@ -38,7 +38,7 @@ pub fn format_uptime(secs: u64) -> String {
     } else if hours > 0 {
         format!("{hours}h {mins}m")
     } else if mins > 0 {
-        format!("{mins}m {rem_secs}s")
+        format!("{mins}m")
     } else {
         format!("{rem_secs}s")
     }

@@ -27,10 +27,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let window_visible = Arc::new(AtomicBool::new(false));
     let wake_ui_slot: Arc<OnceLock<slint::Weak<AppWindow>>> = Arc::new(OnceLock::new());
+    let worker_tx_slot: Arc<OnceLock<std::sync::mpsc::Sender<WorkerCommand>>> =
+        Arc::new(OnceLock::new());
 
     let _instance_guard = match instance::acquire_or_wake({
         let wake_ui_slot = Arc::clone(&wake_ui_slot);
         let window_visible = Arc::clone(&window_visible);
+        let worker_tx_slot = Arc::clone(&worker_tx_slot);
         Arc::new(move || {
             if let Some(ui_weak) = wake_ui_slot.get() {
                 let wv = Arc::clone(&window_visible);
@@ -39,11 +42,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     wv.store(true, Ordering::SeqCst);
                 });
             }
+            if let Some(tx) = worker_tx_slot.get() {
+                let _ = tx.send(WorkerCommand::RefreshNow);
+            }
         })
     }) {
         instance::InstanceAcquisition::Primary(guard) => guard,
         instance::InstanceAcquisition::AlreadyRunning => return Ok(()),
     };
+
+    // Set Wayland app_id / X11 WM_CLASS before creating the window so Hyprland
+    // rules and StartupWMClass in the .desktop file match cleanly.
+    let _ = slint::set_xdg_app_id("syncthing-gui");
 
     let ui = AppWindow::new()?;
     let _ = wake_ui_slot.set(ui.as_weak());
@@ -60,9 +70,6 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_new_folder_path(default_sync_folder_path().into());
     ui.set_show_setup_wizard(should_show_wizard);
 
-    let worker_tx_slot: Arc<OnceLock<std::sync::mpsc::Sender<WorkerCommand>>> =
-        Arc::new(OnceLock::new());
-
     let tray = {
         let ui_weak = ui.as_weak();
         let window_visible = Arc::clone(&window_visible);
@@ -74,9 +81,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     let _ = ui.show();
                     wv.store(true, Ordering::SeqCst);
                 });
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::RefreshNow);
+                }
             }
             TrayAction::ToggleWindow => {
                 let wv = Arc::clone(&window_visible);
+                let tx_slot = Arc::clone(&worker_tx_slot);
                 let _ = ui_weak.upgrade_in_event_loop(move |ui| {
                     if wv.load(Ordering::SeqCst) {
                         let _ = ui.hide();
@@ -84,6 +95,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     } else {
                         let _ = ui.show();
                         wv.store(true, Ordering::SeqCst);
+                        if let Some(tx) = tx_slot.get() {
+                            let _ = tx.send(WorkerCommand::RefreshNow);
+                        }
                     }
                 });
             }
@@ -140,6 +154,7 @@ fn main() -> Result<(), slint::PlatformError> {
         initial_settings,
         initial_notice,
         Arc::clone(&tray),
+        Arc::clone(&window_visible),
     );
     let _ = worker_tx_slot.set(tx.clone());
 
