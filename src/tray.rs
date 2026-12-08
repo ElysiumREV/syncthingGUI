@@ -14,6 +14,7 @@ pub struct TrayState {
     pub status: TrayStatus,
     pub summary: String,
     pub connected: bool,
+    pub all_paused: bool,
     pub service_available: bool,
     pub service_active: bool,
 }
@@ -24,6 +25,7 @@ impl Default for TrayState {
             status: TrayStatus::Offline,
             summary: "Syncthing · Offline".to_string(),
             connected: false,
+            all_paused: false,
             service_available: false,
             service_active: false,
         }
@@ -36,6 +38,8 @@ pub enum TrayAction {
     ShowWindow,
     ToggleWindow,
     RescanAll,
+    PauseAll,
+    ResumeAll,
     OpenWebUi,
     StartService,
     QuitGuiOnly,
@@ -294,6 +298,23 @@ mod linux {
                     enabled: self.state.connected,
                     activate: Box::new(|this: &mut Self| {
                         (this.on_action)(TrayAction::RescanAll);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+                StandardItem {
+                    label: if self.state.all_paused {
+                        "Retomar todos os dispositivos".to_string()
+                    } else {
+                        "Pausar todos os dispositivos".to_string()
+                    },
+                    enabled: self.state.connected,
+                    activate: Box::new(|this: &mut Self| {
+                        if this.state.all_paused {
+                            (this.on_action)(TrayAction::ResumeAll);
+                        } else {
+                            (this.on_action)(TrayAction::PauseAll);
+                        }
                     }),
                     ..Default::default()
                 }

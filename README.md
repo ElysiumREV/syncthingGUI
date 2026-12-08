@@ -12,6 +12,9 @@ Interface gráfica leve e multiplataforma (Linux/Wayland e Windows) para o [Sync
 - Criação rápida de novas pastas (`+ Nova Pasta`) com seletor nativo de diretórios (`xdg-portal` no Linux / Explorer no Windows), pareamento de dispositivos remotos (`+ Adicionar Dispositivo`) e cópia do seu ID com 1 clique.
 - Pedidos pendentes de conexão de dispositivos e compartilhamento de pastas (aceitar ou recusar direto no app).
 - Edição e remoção de pastas e dispositivos, incluindo gerenciamento de quais dispositivos compartilham cada pasta.
+- Diagnóstico por pasta (**Detalhes**): fila de arquivos pendentes, erros específicos por arquivo, última alteração e detector local de conflitos (`.sync-conflict-*`) com remoção segura.
+- **Pausar tudo / Retomar tudo** em 1 clique (na aba Dispositivos e no menu da bandeja) e **Limite de Banda** (download/upload em KiB/s).
+- **Instância única (*Single Instance*)** e atalhos de teclado (`Esc`, `Ctrl+R`/`F5`, `Ctrl+1/2/3`).
 - Controle do serviço de usuário no Linux (`systemd --user` / `syncthing.service`): iniciar quando estiver offline, reiniciar, parar e habilitar/desabilitar inicialização automática com o usuário.
 - Integração desktop completa: ícone na bandeja (**System Tray / Waybar** via `StatusNotifierItem` no Linux e bandeja nativa no Windows) com cor dinâmica por status, opção de **minimizar para a bandeja**, flag `--minimized`, notificações desktop e instalação em 1 clique do atalho `.desktop` + ícone SVG.
 - Opção ao fechar a janela: minimizar para a bandeja, manter o Syncthing rodando em segundo plano ou fechar e desligar o serviço também (com escolha configurável).

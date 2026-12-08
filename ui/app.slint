@@ -50,6 +50,23 @@ export struct ShareDeviceItem {
     shared: bool,
 }
 
+export struct DetailNeedItem {
+    name: string,
+    size-text: string,
+    stage: string,
+}
+
+export struct DetailErrorItem {
+    path: string,
+    error: string,
+}
+
+export struct DetailConflictItem {
+    relative-path: string,
+    full-path: string,
+    size-text: string,
+}
+
 global Theme {
     out property <color> bg: #111318;
     out property <color> surface: #181b23;
@@ -263,6 +280,7 @@ component FolderCard inherits Rectangle {
     callback rescan-folder(string);
     callback toggle-pause(string, bool);
     callback edit-folder(string);
+    callback folder-details(string);
 
     border-radius: 10px;
     background: Theme.surface;
@@ -385,6 +403,11 @@ component FolderCard inherits Rectangle {
                 ActionButton {
                     label: "Abrir";
                     clicked => { root.open-folder(item.path); }
+                }
+
+                ActionButton {
+                    label: "Detalhes";
+                    clicked => { root.folder-details(item.id); }
                 }
 
                 ActionButton {
@@ -519,6 +542,8 @@ export component AppWindow inherits Window {
     in property <[PendingDeviceItem]> pending-devices: [];
     in property <[PendingFolderItem]> pending-folders: [];
     in property <int> connected-devices-count: 0;
+    in property <bool> all-devices-paused: false;
+    in property <string> bandwidth-summary-text: "";
 
     // Environment & systemd --user service state
     in property <bool> env-binary-ok: false;
@@ -543,6 +568,19 @@ export component AppWindow inherits Window {
     // 0 = Perguntar, 1 = Só fechar GUI, 2 = Fechar e desligar Syncthing, 3 = Minimizar p/ bandeja
     in-out property <int> settings-close-behavior: 0;
     in-out property <bool> settings-notifications: true;
+    in-out property <string> settings-max-recv-kbps: "0";
+    in-out property <string> settings-max-send-kbps: "0";
+
+    // Folder details & conflicts modal state
+    in-out property <bool> show-folder-details: false;
+    in property <bool> details-loading: false;
+    in property <string> details-folder-id: "";
+    in property <string> details-folder-label: "";
+    in property <string> details-folder-path: "";
+    in property <string> details-last-file: "";
+    in property <[DetailNeedItem]> details-needed: [];
+    in property <[DetailErrorItem]> details-errors: [];
+    in property <[DetailConflictItem]> details-conflicts: [];
 
     // Quick-add forms (used both in tabs and Setup Wizard)
     in-out property <bool> show-add-folder: false;
@@ -597,6 +635,10 @@ export component AppWindow inherits Window {
 
     callback refresh-clicked();
     callback rescan-all-clicked();
+    callback toggle-pause-all-clicked();
+    callback save-bandwidth-clicked();
+    callback folder-details-clicked(string);
+    callback delete-conflict-clicked(string, string);
     callback open-web-ui-clicked();
     callback open-folder-clicked(string);
     callback rescan-folder-clicked(string);
@@ -640,6 +682,62 @@ export component AppWindow inherits Window {
     callback close-gui-only-clicked();
     callback close-and-stop-clicked();
     callback close-cancel-clicked();
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.show-close-dialog && !root.closing-in-progress {
+                    root.show-close-dialog = false;
+                    return accept;
+                }
+                if root.show-folder-details {
+                    root.show-folder-details = false;
+                    return accept;
+                }
+                if root.show-edit-folder {
+                    root.show-edit-folder = false;
+                    root.confirm-delete-folder = false;
+                    return accept;
+                }
+                if root.show-edit-device {
+                    root.show-edit-device = false;
+                    root.confirm-delete-device = false;
+                    return accept;
+                }
+                if root.show-accept-folder {
+                    root.show-accept-folder = false;
+                    return accept;
+                }
+                if root.show-add-folder {
+                    root.show-add-folder = false;
+                    return accept;
+                }
+                if root.show-add-device {
+                    root.show-add-device = false;
+                    return accept;
+                }
+            }
+            if event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R")) {
+                root.refresh-clicked();
+                return accept;
+            }
+            if event.modifiers.control && event.text == "1" {
+                root.active-tab = 0;
+                return accept;
+            }
+            if event.modifiers.control && event.text == "2" {
+                root.active-tab = 1;
+                return accept;
+            }
+            if event.modifiers.control && event.text == "3" {
+                root.active-tab = 2;
+                return accept;
+            }
+            return reject;
+        }
 
     VerticalLayout {
         padding: 16px;
@@ -1127,6 +1225,7 @@ export component AppWindow inherits Window {
                 for folder in root.folders : FolderCard {
                     item: folder;
                     open-folder(p) => { root.open-folder-clicked(p); }
+                    folder-details(id) => { root.folder-details-clicked(id); }
                     rescan-folder(id) => { root.rescan-folder-clicked(id); }
                     toggle-pause(id, paused) => { root.toggle-folder-pause-clicked(id, paused); }
                     edit-folder(id) => { root.edit-folder-clicked(id); }
@@ -1158,6 +1257,11 @@ export component AppWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 8px;
+
+                        if root.devices.length > 0 : ActionButton {
+                            label: root.all-devices-paused ? "Retomar tudo" : "Pausar tudo";
+                            clicked => { root.toggle-pause-all-clicked(); }
+                        }
 
                         ActionButton {
                             label: "Copiar meu ID";
@@ -1529,6 +1633,88 @@ export component AppWindow inherits Window {
                                     ? "Atualizar atalho no menu (.desktop)"
                                     : "Instalar atalho no menu (.desktop)";
                                 clicked => { root.install-desktop-entry-clicked(); }
+                            }
+                        }
+                    }
+                }
+
+                // Card 2.8: Limite de Banda
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "Limite de Banda (Syncthing)";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+
+                            if root.bandwidth-summary-text != "" : Text {
+                                text: root.bandwidth-summary-text;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: "Valores em KiB/s (use 0 para ilimitado).";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Download máx. (KiB/s)";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                }
+                                LineEdit {
+                                    text <=> root.settings-max-recv-kbps;
+                                    placeholder-text: "0";
+                                    enabled: root.connected;
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: "Upload máx. (KiB/s)";
+                                    color: Theme.text-secondary;
+                                    font-size: 11px;
+                                }
+                                LineEdit {
+                                    text <=> root.settings-max-send-kbps;
+                                    placeholder-text: "0";
+                                    enabled: root.connected;
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: end;
+                                ActionButton {
+                                    label: "Aplicar limites";
+                                    primary: true;
+                                    enabled: root.connected;
+                                    clicked => { root.save-bandwidth-clicked(); }
+                                }
                             }
                         }
                     }
@@ -2523,6 +2709,284 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Folder Details, Pending Queue, Errors & Conflicts Modal Overlay
+    if root.show-folder-details : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => { root.show-folder-details = false; }
+        }
+
+        Rectangle {
+            width: Math.min(640px, parent.width - 32px);
+            height: Math.min(540px, parent.height - 32px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            border-radius: 12px;
+            background: Theme.surface;
+            border-width: 1px;
+            border-color: Theme.border;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Detalhes · " + root.details-folder-label;
+                            color: Theme.text;
+                            font-size: 16px;
+                            font-weight: 700;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.details-folder-path;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                label: "Abrir pasta";
+                                clicked => { root.open-folder-clicked(root.details-folder-path); }
+                            }
+                            ActionButton {
+                                label: root.details-loading ? "Carregando..." : "Atualizar";
+                                enabled: !root.details-loading;
+                                clicked => { root.folder-details-clicked(root.details-folder-id); }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    border-radius: 7px;
+                    background: Theme.surface-alt;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    HorizontalLayout {
+                        padding: 9px;
+                        Text {
+                            text: root.details-last-file != ""
+                                ? root.details-last-file
+                                : "Carregando informações da pasta...";
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        alignment: start;
+                        spacing: 12px;
+                        padding-right: 6px;
+
+                        // Section 1: Conflicts
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Conflitos (.sync-conflict-*)";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                StatusBadge {
+                                    label: root.details-conflicts.length + "";
+                                    tone: root.details-conflicts.length > 0 ? 2 : 0;
+                                }
+                            }
+
+                            if root.details-conflicts.length == 0 : Text {
+                                text: "Nenhum arquivo em conflito encontrado nesta pasta.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+
+                            for conf in root.details-conflicts : Rectangle {
+                                border-radius: 7px;
+                                background: #2b2214;
+                                border-width: 1px;
+                                border-color: #5e4923;
+
+                                HorizontalLayout {
+                                    padding: 9px;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        spacing: 2px;
+                                        horizontal-stretch: 1;
+                                        Text {
+                                            text: conf.relative-path;
+                                            color: #ffd58a;
+                                            font-size: 12px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: conf.size-text;
+                                            color: #c7a974;
+                                            font-size: 11px;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        ActionButton {
+                                            label: "Apagar conflito";
+                                            danger: true;
+                                            clicked => {
+                                                root.delete-conflict-clicked(
+                                                    root.details-folder-id,
+                                                    conf.full-path
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Section 2: Sync Errors
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Erros de sincronização";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                StatusBadge {
+                                    label: root.details-errors.length + "";
+                                    tone: root.details-errors.length > 0 ? 3 : 0;
+                                }
+                            }
+
+                            if root.details-errors.length == 0 : Text {
+                                text: "Nenhum erro de arquivo nesta pasta.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+
+                            for fe in root.details-errors : Rectangle {
+                                border-radius: 7px;
+                                background: #2e1619;
+                                border-width: 1px;
+                                border-color: #61272e;
+
+                                VerticalLayout {
+                                    padding: 9px;
+                                    spacing: 2px;
+                                    Text {
+                                        text: fe.path;
+                                        color: Theme.err;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: fe.error;
+                                        color: #f5a3a3;
+                                        font-size: 11px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Section 3: Needed / Pending Queue
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: "Fila / Arquivos pendentes";
+                                    color: Theme.text;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                StatusBadge {
+                                    label: root.details-needed.length + "";
+                                    tone: root.details-needed.length > 0 ? 1 : 0;
+                                }
+                            }
+
+                            if root.details-needed.length == 0 : Text {
+                                text: "Todos os arquivos estão sincronizados.";
+                                color: Theme.text-muted;
+                                font-size: 12px;
+                            }
+
+                            for nf in root.details-needed : Rectangle {
+                                border-radius: 7px;
+                                background: Theme.surface-alt;
+                                border-width: 1px;
+                                border-color: Theme.border;
+
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    spacing: 10px;
+                                    Text {
+                                        text: nf.name;
+                                        color: Theme.text;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: nf.stage + " · " + nf.size-text;
+                                        color: Theme.text-muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    ActionButton {
+                        label: "Fechar";
+                        clicked => { root.show-folder-details = false; }
+                    }
+                }
+            }
+        }
+    }
+
     // Close Confirmation Modal Overlay
     if root.show-close-dialog : Rectangle {
         x: 0px;
@@ -2635,5 +3099,6 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
     }
 }

@@ -2,6 +2,7 @@
 
 mod config;
 mod format;
+mod instance;
 mod notify;
 mod service;
 mod syncthing;
@@ -24,7 +25,28 @@ slint::include_modules!();
 fn main() -> Result<(), slint::PlatformError> {
     let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
 
+    let window_visible = Arc::new(AtomicBool::new(false));
+    let wake_ui_slot: Arc<OnceLock<slint::Weak<AppWindow>>> = Arc::new(OnceLock::new());
+
+    let _instance_guard = match instance::acquire_or_wake({
+        let wake_ui_slot = Arc::clone(&wake_ui_slot);
+        let window_visible = Arc::clone(&window_visible);
+        Arc::new(move || {
+            if let Some(ui_weak) = wake_ui_slot.get() {
+                let wv = Arc::clone(&window_visible);
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    let _ = ui.show();
+                    wv.store(true, Ordering::SeqCst);
+                });
+            }
+        })
+    }) {
+        instance::InstanceAcquisition::Primary(guard) => guard,
+        instance::InstanceAcquisition::AlreadyRunning => return Ok(()),
+    };
+
     let ui = AppWindow::new()?;
+    let _ = wake_ui_slot.set(ui.as_weak());
     let (initial_settings, initial_notice, should_show_wizard) = load_settings();
 
     ui.set_settings_url(initial_settings.base_url.clone().into());
@@ -38,7 +60,6 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_new_folder_path(default_sync_folder_path().into());
     ui.set_show_setup_wizard(should_show_wizard);
 
-    let window_visible = Arc::new(AtomicBool::new(false));
     let worker_tx_slot: Arc<OnceLock<std::sync::mpsc::Sender<WorkerCommand>>> =
         Arc::new(OnceLock::new());
 
@@ -69,6 +90,16 @@ fn main() -> Result<(), slint::PlatformError> {
             TrayAction::RescanAll => {
                 if let Some(tx) = worker_tx_slot.get() {
                     let _ = tx.send(WorkerCommand::RescanAll);
+                }
+            }
+            TrayAction::PauseAll => {
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::PauseAllDevices);
+                }
+            }
+            TrayAction::ResumeAll => {
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::ResumeAllDevices);
                 }
             }
             TrayAction::OpenWebUi => {
@@ -183,6 +214,62 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         ui.on_rescan_all_clicked(move || {
             let _ = tx.send(WorkerCommand::RescanAll);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_toggle_pause_all_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                if ui.get_all_devices_paused() {
+                    let _ = tx.send(WorkerCommand::ResumeAllDevices);
+                } else {
+                    let _ = tx.send(WorkerCommand::PauseAllDevices);
+                }
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_save_bandwidth_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                let recv = ui
+                    .get_settings_max_recv_kbps()
+                    .trim()
+                    .parse::<i64>()
+                    .unwrap_or(0)
+                    .max(0);
+                let send = ui
+                    .get_settings_max_send_kbps()
+                    .trim()
+                    .parse::<i64>()
+                    .unwrap_or(0)
+                    .max(0);
+                let _ = tx.send(WorkerCommand::SetBandwidthLimits {
+                    max_recv_kbps: recv,
+                    max_send_kbps: send,
+                });
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_folder_details_clicked(move |id| {
+            let _ = tx.send(WorkerCommand::OpenFolderDetails(id.to_string()));
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_delete_conflict_clicked(move |folder_id, full_path| {
+            let _ = tx.send(WorkerCommand::DeleteConflictFile {
+                folder_id: folder_id.to_string(),
+                full_path: full_path.to_string(),
+            });
         });
     }
 

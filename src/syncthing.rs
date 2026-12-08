@@ -2,8 +2,9 @@ use crate::config::{expand_tilde, AppSettings};
 use crate::format::{compute_progress_percent, translate_folder_state, translate_folder_type};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ureq::tls::{TlsConfig, TlsProvider};
 use ureq::Agent;
@@ -51,6 +52,37 @@ pub struct PendingFolder {
 }
 
 #[derive(Debug, Clone)]
+pub struct NeededFileEntry {
+    pub name: String,
+    pub size: u64,
+    pub stage: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderFileError {
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictFile {
+    pub relative_path: String,
+    pub full_path: PathBuf,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderDetails {
+    pub folder_id: String,
+    pub label: String,
+    pub path: String,
+    pub last_file_summary: String,
+    pub needed_files: Vec<NeededFileEntry>,
+    pub file_errors: Vec<FolderFileError>,
+    pub conflicts: Vec<ConflictFile>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DeviceSnapshot {
     pub id: String,
     pub name: String,
@@ -73,6 +105,8 @@ pub struct SyncthingSnapshot {
     pub up_rate_bps: f64,
     pub total_in_bytes: u64,
     pub total_out_bytes: u64,
+    pub max_recv_kbps: i64,
+    pub max_send_kbps: i64,
     pub folders: Vec<FolderSnapshot>,
     pub devices: Vec<DeviceSnapshot>,
     pub pending_devices: Vec<PendingDevice>,
@@ -170,6 +204,7 @@ impl SyncthingClient {
         let config_folders: Vec<ApiConfigFolder> = self.get_json("/rest/config/folders")?;
         let config_devices: Vec<ApiConfigDevice> = self.get_json("/rest/config/devices")?;
         let connections: ApiConnectionsResponse = self.get_json("/rest/system/connections")?;
+        let options: ApiConfigOptions = self.get_json("/rest/config/options").unwrap_or_default();
         let errors_resp: ApiSystemErrors = self.get_json("/rest/system/error").unwrap_or_default();
         let pending_devs_map: HashMap<String, ApiPendingDevice> = self
             .get_json("/rest/cluster/pending/devices")
@@ -360,6 +395,8 @@ impl SyncthingClient {
                 up_rate_bps,
                 total_in_bytes: connections.total.in_bytes_total,
                 total_out_bytes: connections.total.out_bytes_total,
+                max_recv_kbps: options.max_recv_kbps.max(0),
+                max_send_kbps: options.max_send_kbps.max(0),
                 folders,
                 devices,
                 pending_devices,
@@ -697,6 +734,180 @@ impl SyncthingClient {
 
         self.post_json("/rest/config/folders", &folder_obj)
     }
+
+    pub fn pause_all_devices(&self) -> Result<(), String> {
+        self.post_empty("/rest/system/pause")
+    }
+
+    pub fn resume_all_devices(&self) -> Result<(), String> {
+        self.post_empty("/rest/system/resume")
+    }
+
+    pub fn set_bandwidth_limits(&self, max_recv_kbps: i64, max_send_kbps: i64) -> Result<(), String> {
+        self.patch_json(
+            "/rest/config/options",
+            &json!({
+                "maxRecvKbps": max_recv_kbps.max(0),
+                "maxSendKbps": max_send_kbps.max(0),
+            }),
+        )
+    }
+
+    pub fn fetch_folder_details(
+        &self,
+        folder_id: &str,
+        label: &str,
+        folder_path: &str,
+    ) -> Result<FolderDetails, String> {
+        let encoded = url_encode(folder_id);
+        let need_resp: ApiDbNeedResponse = self
+            .get_json(&format!("/rest/db/need?folder={encoded}&perpage=25"))
+            .unwrap_or_default();
+        let errors_resp: ApiFolderErrorsResponse = self
+            .get_json(&format!("/rest/folder/errors?folder={encoded}"))
+            .unwrap_or_default();
+        let stats_map: HashMap<String, ApiFolderStats> =
+            self.get_json("/rest/stats/folder").unwrap_or_default();
+
+        let mut needed_files = Vec::new();
+        for item in need_resp.progress {
+            needed_files.push(NeededFileEntry {
+                name: item.name,
+                size: item.size,
+                stage: "Sincronizando".to_string(),
+            });
+        }
+        for item in need_resp.queued {
+            needed_files.push(NeededFileEntry {
+                name: item.name,
+                size: item.size,
+                stage: "Na fila".to_string(),
+            });
+        }
+        for item in need_resp.rest {
+            needed_files.push(NeededFileEntry {
+                name: item.name,
+                size: item.size,
+                stage: "Pendente".to_string(),
+            });
+        }
+
+        let file_errors = errors_resp
+            .errors
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| FolderFileError {
+                path: e.path,
+                error: e.error,
+            })
+            .collect();
+
+        let last_file_summary = stats_map
+            .get(folder_id)
+            .and_then(|s| {
+                let fname = s.last_file.filename.trim();
+                if fname.is_empty() {
+                    None
+                } else {
+                    let verb = if s.last_file.deleted {
+                        "Removido"
+                    } else {
+                        "Atualizado"
+                    };
+                    Some(format!("{verb}: {fname}"))
+                }
+            })
+            .unwrap_or_else(|| "Nenhuma alteração recente registrada.".to_string());
+
+        let resolved_root = expand_tilde(folder_path);
+        let conflicts = scan_sync_conflicts(&resolved_root, 50);
+
+        Ok(FolderDetails {
+            folder_id: folder_id.to_string(),
+            label: label.to_string(),
+            path: folder_path.to_string(),
+            last_file_summary,
+            needed_files,
+            file_errors,
+            conflicts,
+        })
+    }
+}
+
+pub fn scan_sync_conflicts(root: &Path, max_results: usize) -> Vec<ConflictFile> {
+    if !root.is_dir() || max_results == 0 {
+        return Vec::new();
+    }
+
+    let mut conflicts = Vec::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(root.to_path_buf());
+    let mut visited_dirs = 0usize;
+    const MAX_DIRS: usize = 4_000;
+
+    while let Some(dir) = queue.pop_front() {
+        if visited_dirs >= MAX_DIRS || conflicts.len() >= max_results {
+            break;
+        }
+        visited_dirs += 1;
+
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name();
+            let name_str = file_name.to_string_lossy();
+
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+
+            if ft.is_dir() {
+                if matches!(
+                    name_str.as_ref(),
+                    ".stversions" | ".stfolder" | ".git" | "node_modules" | "target"
+                ) {
+                    continue;
+                }
+                queue.push_back(path);
+            } else if ft.is_file() && name_str.contains(".sync-conflict-") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string();
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                conflicts.push(ConflictFile {
+                    relative_path: rel,
+                    full_path: path,
+                    size,
+                });
+                if conflicts.len() >= max_results {
+                    break;
+                }
+            }
+        }
+    }
+
+    conflicts.sort_by_key(|c| c.relative_path.to_lowercase());
+    conflicts
+}
+
+pub fn delete_conflict_file(full_path: &Path) -> Result<(), String> {
+    let name = full_path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    if !name.contains(".sync-conflict-") {
+        return Err("Recusado: o arquivo não parece ser um arquivo .sync-conflict.".to_string());
+    }
+    if !full_path.is_file() {
+        return Err("Arquivo de conflito não encontrado no disco.".to_string());
+    }
+    fs::remove_file(full_path)
+        .map_err(|e| format!("Falha ao remover conflito {}: {e}", full_path.display()))
 }
 
 pub fn folder_type_from_index(idx: i32) -> &'static str {
@@ -905,6 +1116,61 @@ struct ApiErrorEntry {
     message: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiConfigOptions {
+    #[serde(default)]
+    max_recv_kbps: i64,
+    #[serde(default)]
+    max_send_kbps: i64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiDbNeedResponse {
+    #[serde(default)]
+    progress: Vec<ApiDbNeedItem>,
+    #[serde(default)]
+    queued: Vec<ApiDbNeedItem>,
+    #[serde(default)]
+    rest: Vec<ApiDbNeedItem>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiDbNeedItem {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiFolderErrorsResponse {
+    errors: Option<Vec<ApiFolderFileError>>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiFolderFileError {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    error: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ApiFolderStats {
+    #[serde(default)]
+    last_file: ApiFolderLastFile,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ApiFolderLastFile {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    deleted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,5 +1186,32 @@ mod tests {
         assert_eq!(slugify_folder_id("Meus Documentos!"), "meus-documentos");
         assert_eq!(slugify_folder_id("  Sync_01 "), "sync-01");
         assert_eq!(slugify_folder_id("!!!"), "pasta-sync");
+    }
+
+    #[test]
+    fn scans_and_safely_deletes_conflict_files() {
+        let dir = std::env::temp_dir().join(format!("st-gui-test-{}", std::process::id()));
+        let sub = dir.join("nested");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).unwrap();
+
+        let normal = dir.join("notes.txt");
+        let conflict = sub.join("notes.sync-conflict-20261208-100000-ABCDEFG.txt");
+        fs::write(&normal, "keep").unwrap();
+        fs::write(&conflict, "dup").unwrap();
+
+        let found = scan_sync_conflicts(&dir, 10);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].relative_path.contains(".sync-conflict-"));
+
+        // Safety check: refuses to delete non-conflict files
+        assert!(delete_conflict_file(&normal).is_err());
+        assert!(normal.is_file());
+
+        // Deletes genuine conflict file
+        assert!(delete_conflict_file(&conflict).is_ok());
+        assert!(!conflict.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

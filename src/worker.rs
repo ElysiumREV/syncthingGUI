@@ -5,14 +5,17 @@ use crate::format::{format_bytes, format_rate, format_uptime, short_device_id};
 use crate::notify;
 use crate::service::{self, EnvironmentCheck, ServiceStatus};
 use crate::syncthing::{
-    folder_type_from_index, folder_type_to_index, RateSample, SyncthingClient, SyncthingSnapshot,
+    delete_conflict_file, folder_type_from_index, folder_type_to_index, RateSample,
+    SyncthingClient, SyncthingSnapshot,
 };
 use crate::tray::{TrayController, TrayState, TrayStatus};
 use crate::{
-    AppWindow, DeviceItem, FolderItem, PendingDeviceItem, PendingFolderItem, ShareDeviceItem,
+    AppWindow, DetailConflictItem, DetailErrorItem, DetailNeedItem, DeviceItem, FolderItem,
+    PendingDeviceItem, PendingFolderItem, ShareDeviceItem,
 };
 use slint::{ModelRc, SharedString, VecModel, Weak};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -24,6 +27,17 @@ pub enum WorkerCommand {
     RefreshNow,
     RescanFolder(String),
     RescanAll,
+    PauseAllDevices,
+    ResumeAllDevices,
+    SetBandwidthLimits {
+        max_recv_kbps: i64,
+        max_send_kbps: i64,
+    },
+    OpenFolderDetails(String),
+    DeleteConflictFile {
+        folder_id: String,
+        full_path: String,
+    },
     ToggleFolderPause { id: String, paused: bool },
     ToggleDevicePause { id: String, paused: bool },
     UpdateSettings(AppSettings),
@@ -156,6 +170,7 @@ struct WorkerState {
     client: SyncthingClient,
     prev_sample: Option<RateSample>,
     last_snapshot: Option<SyncthingSnapshot>,
+    bandwidth_synced_once: bool,
     notifier: NotificationTracker,
     tray: Arc<TrayController>,
 }
@@ -188,6 +203,7 @@ fn worker_loop(
         client,
         prev_sample: None,
         last_snapshot: None,
+        bandwidth_synced_once: false,
         notifier: NotificationTracker::default(),
         tray,
     };
@@ -221,6 +237,47 @@ fn worker_loop(
                             "Escaneamento de todas as pastas iniciado.".to_string(),
                         );
                         poll_once(&ui_weak, &mut state);
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
+                WorkerCommand::PauseAllDevices => match state.client.pause_all_devices() {
+                    Ok(()) => {
+                        push_notice(&ui_weak, "Todos os dispositivos pausados.".to_string());
+                        poll_once(&ui_weak, &mut state);
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
+                WorkerCommand::ResumeAllDevices => match state.client.resume_all_devices() {
+                    Ok(()) => {
+                        push_notice(&ui_weak, "Todos os dispositivos retomados.".to_string());
+                        poll_once(&ui_weak, &mut state);
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
+                WorkerCommand::SetBandwidthLimits {
+                    max_recv_kbps,
+                    max_send_kbps,
+                } => match state
+                    .client
+                    .set_bandwidth_limits(max_recv_kbps, max_send_kbps)
+                {
+                    Ok(()) => {
+                        state.bandwidth_synced_once = false;
+                        push_notice(&ui_weak, "Limites de banda atualizados.".to_string());
+                        poll_once(&ui_weak, &mut state);
+                    }
+                    Err(err) => push_error(&ui_weak, err),
+                },
+                WorkerCommand::OpenFolderDetails(folder_id) => {
+                    load_and_push_folder_details(&ui_weak, &state, &folder_id);
+                }
+                WorkerCommand::DeleteConflictFile {
+                    folder_id,
+                    full_path,
+                } => match delete_conflict_file(&PathBuf::from(&full_path)) {
+                    Ok(()) => {
+                        push_notice(&ui_weak, "Arquivo de conflito removido.".to_string());
+                        load_and_push_folder_details(&ui_weak, &state, &folder_id);
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
@@ -752,7 +809,9 @@ fn run_initial_setup(ui_weak: &Weak<AppWindow>, state: &mut WorkerState, enable_
             state.prev_sample = Some(sample);
             state.last_snapshot = Some(snapshot.clone());
             update_tray_from_snapshot(&state.tray, &snapshot, &svc);
-            apply_snapshot(ui_weak, snapshot);
+            let sync_bw = !state.bandwidth_synced_once;
+            state.bandwidth_synced_once = true;
+            apply_snapshot(ui_weak, snapshot, sync_bw);
             connected_ok = true;
             break;
         }
@@ -794,7 +853,9 @@ fn poll_once(ui_weak: &Weak<AppWindow>, state: &mut WorkerState) {
                 .process(&snapshot, state.settings.notifications_enabled);
             update_tray_from_snapshot(&state.tray, &snapshot, &svc_status);
             state.last_snapshot = Some(snapshot.clone());
-            apply_snapshot(ui_weak, snapshot);
+            let sync_bw = !state.bandwidth_synced_once;
+            state.bandwidth_synced_once = true;
+            apply_snapshot(ui_weak, snapshot, sync_bw);
         }
         Err(err) => {
             state.prev_sample = None;
@@ -802,6 +863,7 @@ fn poll_once(ui_weak: &Weak<AppWindow>, state: &mut WorkerState) {
                 status: TrayStatus::Offline,
                 summary: "Syncthing · Offline".to_string(),
                 connected: false,
+                all_paused: false,
                 service_available: svc_status.available,
                 service_active: svc_status.active,
             });
@@ -854,13 +916,83 @@ fn update_tray_from_snapshot(
         )
     };
 
+    let all_paused = !snapshot.devices.is_empty() && snapshot.devices.iter().all(|d| d.paused);
+
     tray.update(TrayState {
         status,
         summary,
         connected: true,
+        all_paused,
         service_available: svc.available,
         service_active: svc.active,
     });
+}
+
+fn load_and_push_folder_details(ui_weak: &Weak<AppWindow>, state: &WorkerState, folder_id: &str) {
+    let Some(snap) = &state.last_snapshot else {
+        return;
+    };
+    let Some(folder) = snap.folders.iter().find(|f| f.id == folder_id) else {
+        return;
+    };
+
+    let _ = ui_weak.upgrade_in_event_loop(|ui| {
+        ui.set_details_loading(true);
+        ui.set_show_folder_details(true);
+    });
+
+    match state
+        .client
+        .fetch_folder_details(&folder.id, &folder.label, &folder.path)
+    {
+        Ok(details) => {
+            let need_items: Vec<DetailNeedItem> = details
+                .needed_files
+                .into_iter()
+                .map(|n| DetailNeedItem {
+                    name: SharedString::from(n.name),
+                    size_text: SharedString::from(format_bytes(n.size)),
+                    stage: SharedString::from(n.stage),
+                })
+                .collect();
+
+            let err_items: Vec<DetailErrorItem> = details
+                .file_errors
+                .into_iter()
+                .map(|e| DetailErrorItem {
+                    path: SharedString::from(e.path),
+                    error: SharedString::from(e.error),
+                })
+                .collect();
+
+            let conflict_items: Vec<DetailConflictItem> = details
+                .conflicts
+                .into_iter()
+                .map(|c| DetailConflictItem {
+                    relative_path: SharedString::from(c.relative_path),
+                    full_path: SharedString::from(c.full_path.to_string_lossy().to_string()),
+                    size_text: SharedString::from(format_bytes(c.size)),
+                })
+                .collect();
+
+            let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                ui.set_details_folder_id(details.folder_id.into());
+                ui.set_details_folder_label(details.label.into());
+                ui.set_details_folder_path(details.path.into());
+                ui.set_details_last_file(details.last_file_summary.into());
+                ui.set_details_needed(ModelRc::from(Rc::new(VecModel::from(need_items))));
+                ui.set_details_errors(ModelRc::from(Rc::new(VecModel::from(err_items))));
+                ui.set_details_conflicts(ModelRc::from(Rc::new(VecModel::from(conflict_items))));
+                ui.set_details_loading(false);
+            });
+        }
+        Err(err) => {
+            let _ = ui_weak.upgrade_in_event_loop(|ui| {
+                ui.set_details_loading(false);
+            });
+            push_error(ui_weak, err);
+        }
+    }
 }
 
 fn push_env_check(ui_weak: &Weak<AppWindow>, env: EnvironmentCheck) {
@@ -914,8 +1046,25 @@ fn set_wizard_feedback(ui_weak: &Weak<AppWindow>, info: String, error: String) {
     });
 }
 
-fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
+fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot, sync_bw_inputs: bool) {
     let connected_devices = snapshot.devices.iter().filter(|d| d.connected).count() as i32;
+    let all_devices_paused =
+        !snapshot.devices.is_empty() && snapshot.devices.iter().all(|d| d.paused);
+    let max_recv = snapshot.max_recv_kbps;
+    let max_send = snapshot.max_send_kbps;
+    let bw_summary = format!(
+        "Ativo no Syncthing: ↓ {}  ·  ↑ {}",
+        if max_recv <= 0 {
+            "Ilimitado".to_string()
+        } else {
+            format!("{max_recv} KiB/s")
+        },
+        if max_send <= 0 {
+            "Ilimitado".to_string()
+        } else {
+            format!("{max_send} KiB/s")
+        }
+    );
     let version = snapshot.version;
     let full_id = snapshot.my_id;
     let local_id = short_device_id(&full_id);
@@ -1078,6 +1227,12 @@ fn apply_snapshot(ui_weak: &Weak<AppWindow>, snapshot: SyncthingSnapshot) {
             ui.set_banner_error(sys_error.into());
         }
         ui.set_connected_devices_count(connected_devices);
+        ui.set_all_devices_paused(all_devices_paused);
+        ui.set_bandwidth_summary_text(bw_summary.into());
+        if sync_bw_inputs {
+            ui.set_settings_max_recv_kbps(max_recv.to_string().into());
+            ui.set_settings_max_send_kbps(max_send.to_string().into());
+        }
         ui.set_folders(ModelRc::from(Rc::new(VecModel::from(folder_items))));
         ui.set_devices(ModelRc::from(Rc::new(VecModel::from(device_items))));
         ui.set_pending_devices(ModelRc::from(Rc::new(VecModel::from(pending_device_items))));
