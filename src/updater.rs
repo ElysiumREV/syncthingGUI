@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use ureq::tls::{TlsConfig, TlsProvider};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_PAGE_URL: &str = "https://github.com/ElysiumREV/syncthingGUI/releases";
@@ -242,9 +243,13 @@ fn windows_new_exe_path(exe: &Path) -> PathBuf {
 }
 
 fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
+    let tls_config = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .build();
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .tls_config(tls_config)
         .http_status_as_error(false)
         .build();
     config.into()
@@ -618,5 +623,10 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  syncthing-gui-
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn builds_http_agent_with_native_tls() {
+        let _agent = build_http_agent(5);
     }
 }

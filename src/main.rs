@@ -40,11 +40,28 @@ fn main() -> Result<(), slint::PlatformError> {
                -m, --minimized   Inicia minimizado na bandeja do sistema\n  \
                --install         Instala no espaço do usuário (~/.local/bin, sem sudo)\n  \
                --uninstall       Remove a instalação do usuário (~/.local/bin e atalho)\n  \
+               --check-update    Verifica se há nova versão disponível no GitHub\n  \
                -V, --version     Exibe a versão atual\n  \
                -h, --help        Exibe esta ajuda",
             updater::CURRENT_VERSION
         );
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--check-update") {
+        match updater::check_for_update(false) {
+            Ok(updater::UpdateCheckResult::Available(info)) => {
+                println!("Nova versão disponível: {} ({})", info.tag, info.release_url);
+                return Ok(());
+            }
+            Ok(updater::UpdateCheckResult::UpToDate { current_version }) => {
+                println!("Você já está na versão mais recente (v{current_version}).");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Erro: {err}");
+                std::process::exit(1);
+            }
+        }
     }
     if args.iter().any(|a| a == "--install") {
         match notify::install_linux_desktop_entry() {
