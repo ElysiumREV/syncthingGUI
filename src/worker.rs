@@ -10,6 +10,7 @@ use crate::syncthing::{
     SyncthingClient, SyncthingOptions, SyncthingSnapshot,
 };
 use crate::tray::{TrayController, TrayState, TrayStatus};
+use crate::updater::{self, UpdateCheckResult, UpdateInfo};
 use crate::{
     AppWindow, DetailConflictItem, DetailErrorItem, DetailNeedItem, DeviceItem, FolderItem,
     PendingDeviceItem, PendingFolderItem, RecentChangeItem, ShareDeviceItem, SystemLogItem,
@@ -20,9 +21,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug)]
 pub enum WorkerCommand {
@@ -53,6 +56,11 @@ pub enum WorkerCommand {
     SaveCloseBehavior(CloseBehavior),
     SetNotificationsEnabled(bool),
     InstallDesktopEntry,
+    CheckUpdates { manual: bool },
+    ApplyUpdate,
+    OpenUpdateReleasePage,
+    SetCheckUpdatesEnabled(bool),
+    SetIncludePrereleases(bool),
     CheckEnvironment,
     RunInitialSetup { enable_autostart: bool },
     RenameLocalDevice(String),
@@ -211,6 +219,11 @@ struct WorkerState {
     notifier: NotificationTracker,
     tray: Arc<TrayController>,
     window_visible: Arc<AtomicBool>,
+    pending_update: Arc<Mutex<Option<UpdateInfo>>>,
+    update_busy: Arc<AtomicBool>,
+    last_notified_update_tag: Arc<Mutex<Option<String>>>,
+    last_update_check: Option<Instant>,
+    restart_exe_on_exit: Arc<Mutex<Option<PathBuf>>>,
 }
 
 pub fn spawn_worker(
@@ -219,6 +232,7 @@ pub fn spawn_worker(
     initial_notice: Option<String>,
     tray: Arc<TrayController>,
     window_visible: Arc<AtomicBool>,
+    restart_exe_on_exit: Arc<Mutex<Option<PathBuf>>>,
 ) -> (Sender<WorkerCommand>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
@@ -230,6 +244,7 @@ pub fn spawn_worker(
             initial_notice,
             tray,
             window_visible,
+            restart_exe_on_exit,
         );
     });
 
@@ -243,6 +258,7 @@ fn worker_loop(
     initial_notice: Option<String>,
     tray: Arc<TrayController>,
     window_visible: Arc<AtomicBool>,
+    restart_exe_on_exit: Arc<Mutex<Option<PathBuf>>>,
 ) {
     let client = SyncthingClient::new(&initial_settings);
     let mut state = WorkerState {
@@ -258,6 +274,11 @@ fn worker_loop(
         notifier: NotificationTracker::default(),
         tray,
         window_visible,
+        pending_update: Arc::new(Mutex::new(None)),
+        update_busy: Arc::new(AtomicBool::new(false)),
+        last_notified_update_tag: Arc::new(Mutex::new(None)),
+        last_update_check: None,
+        restart_exe_on_exit,
     };
 
     if let Some(notice) = initial_notice {
@@ -266,6 +287,11 @@ fn worker_loop(
 
     push_env_check(&ui_weak, &mut state, service::check_environment());
     poll_once(&ui_weak, &mut state, true);
+
+    if state.settings.check_updates_enabled {
+        state.last_update_check = Some(Instant::now());
+        spawn_update_check(&ui_weak, &state, false, Duration::from_secs(3));
+    }
 
     loop {
         let base_secs = state.settings.poll_interval_secs.clamp(1, 60);
@@ -540,12 +566,44 @@ fn worker_loop(
                     Ok(msg) => {
                         push_notice(&ui_weak, msg);
                         let installed = notify::desktop_entry_installed();
+                        let (can_self_update, exe_path) = updater::current_exe_info();
+                        let exe_str = exe_path.to_string_lossy().to_string();
                         let _ = ui_weak.upgrade_in_event_loop(move |ui| {
                             ui.set_desktop_entry_installed(installed);
+                            ui.set_update_can_self_update(can_self_update);
+                            ui.set_app_exe_path(exe_str.into());
                         });
                     }
                     Err(err) => push_error(&ui_weak, err),
                 },
+                WorkerCommand::CheckUpdates { manual } => {
+                    state.last_update_check = Some(Instant::now());
+                    spawn_update_check(&ui_weak, &state, manual, Duration::ZERO);
+                }
+                WorkerCommand::ApplyUpdate => {
+                    spawn_update_apply(&ui_weak, &state);
+                }
+                WorkerCommand::OpenUpdateReleasePage => {
+                    let url = state
+                        .pending_update
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|u| u.release_url.clone()))
+                        .unwrap_or_else(|| updater::RELEASES_PAGE_URL.to_string());
+                    thread::spawn(move || {
+                        let _ = open::that_detached(&url);
+                    });
+                }
+                WorkerCommand::SetCheckUpdatesEnabled(enabled) => {
+                    state.settings.check_updates_enabled = enabled;
+                    let _ = save_settings(&state.settings);
+                    sync_settings_to_ui(&ui_weak, &state.settings);
+                }
+                WorkerCommand::SetIncludePrereleases(enabled) => {
+                    state.settings.include_prereleases = enabled;
+                    let _ = save_settings(&state.settings);
+                    sync_settings_to_ui(&ui_weak, &state.settings);
+                }
                 WorkerCommand::CheckEnvironment => {
                     push_env_check(&ui_weak, &mut state, service::check_environment());
                     poll_once(&ui_weak, &mut state, true);
@@ -883,6 +941,16 @@ fn worker_loop(
             },
             Err(RecvTimeoutError::Timeout) => {
                 poll_once(&ui_weak, &mut state, false);
+                if state.settings.check_updates_enabled {
+                    let due = state
+                        .last_update_check
+                        .map(|t| t.elapsed() >= UPDATE_CHECK_INTERVAL)
+                        .unwrap_or(true);
+                    if due {
+                        state.last_update_check = Some(Instant::now());
+                        spawn_update_check(&ui_weak, &state, false, Duration::ZERO);
+                    }
+                }
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -1643,6 +1711,8 @@ fn sync_settings_to_ui(ui_weak: &Weak<AppWindow>, settings: &AppSettings) {
     let ignore_tls = settings.ignore_tls_errors;
     let close_behavior_idx = settings.close_behavior.to_index();
     let notifications = settings.notifications_enabled;
+    let check_updates = settings.check_updates_enabled;
+    let include_prereleases = settings.include_prereleases;
 
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         ui.set_settings_url(url.into());
@@ -1651,6 +1721,187 @@ fn sync_settings_to_ui(ui_weak: &Weak<AppWindow>, settings: &AppSettings) {
         ui.set_settings_ignore_tls(ignore_tls);
         ui.set_settings_close_behavior(close_behavior_idx);
         ui.set_settings_notifications(notifications);
+        ui.set_settings_check_updates(check_updates);
+        ui.set_settings_include_prereleases(include_prereleases);
+    });
+}
+
+fn spawn_update_check(
+    ui_weak: &Weak<AppWindow>,
+    state: &WorkerState,
+    manual: bool,
+    initial_delay: Duration,
+) {
+    if state
+        .update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let ui_weak = ui_weak.clone();
+    let include_prereleases = state.settings.include_prereleases;
+    let notifications_enabled = state.settings.notifications_enabled;
+    let pending_update = Arc::clone(&state.pending_update);
+    let update_busy = Arc::clone(&state.update_busy);
+    let last_notified = Arc::clone(&state.last_notified_update_tag);
+
+    if manual {
+        let _ = ui_weak.upgrade_in_event_loop(|ui| {
+            ui.set_update_checking(true);
+            ui.set_update_status_text("Verificando atualizações no GitHub...".into());
+        });
+    }
+
+    thread::spawn(move || {
+        if !initial_delay.is_zero() {
+            thread::sleep(initial_delay);
+        }
+
+        let res = updater::check_for_update(include_prereleases);
+        let (can_self_update, _) = updater::current_exe_info();
+
+        match res {
+            Ok(UpdateCheckResult::Available(info)) => {
+                let tag = info.tag.clone();
+                let label = if info.prerelease {
+                    format!("Nova versão {tag} (pré-release) disponível!")
+                } else {
+                    format!("Nova versão {tag} disponível!")
+                };
+
+                if let Ok(mut slot) = pending_update.lock() {
+                    *slot = Some(info);
+                }
+
+                if notifications_enabled {
+                    let should_notify = last_notified
+                        .lock()
+                        .ok()
+                        .map(|mut g| {
+                            if g.as_deref() == Some(tag.as_str()) {
+                                false
+                            } else {
+                                *g = Some(tag.clone());
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if should_notify {
+                        notify::send_notification(
+                            "Atualização do Syncthing GUI",
+                            &format!("Versão {tag} disponível para instalação."),
+                            false,
+                        );
+                    }
+                }
+
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_update_checking(false);
+                    ui.set_update_available(true);
+                    ui.set_update_banner_dismissed(false);
+                    ui.set_update_version(tag.into());
+                    ui.set_update_can_self_update(can_self_update);
+                    ui.set_update_status_text(label.into());
+                });
+            }
+            Ok(UpdateCheckResult::UpToDate { current_version }) => {
+                if let Ok(mut slot) = pending_update.lock() {
+                    *slot = None;
+                }
+                let msg = format!("Você já está na versão mais recente (v{current_version}).");
+                let msg_for_notice = msg.clone();
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_update_checking(false);
+                    ui.set_update_available(false);
+                    ui.set_update_status_text(msg.into());
+                });
+                if manual {
+                    push_notice(&ui_weak, msg_for_notice);
+                }
+            }
+            Err(err) => {
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_update_checking(false);
+                    if manual {
+                        ui.set_update_status_text(err.into());
+                    }
+                });
+            }
+        }
+
+        update_busy.store(false, Ordering::SeqCst);
+    });
+}
+
+fn spawn_update_apply(ui_weak: &Weak<AppWindow>, state: &WorkerState) {
+    let info = state.pending_update.lock().ok().and_then(|g| g.clone());
+    let Some(info) = info else {
+        push_error(
+            ui_weak,
+            "Nenhuma atualização pendente. Clique em Verificar atualizações primeiro.".to_string(),
+        );
+        return;
+    };
+
+    let (can_self_update, _) = updater::current_exe_info();
+    if !can_self_update {
+        let url = info.release_url.clone();
+        thread::spawn(move || {
+            let _ = open::that_detached(&url);
+        });
+        push_notice(
+            ui_weak,
+            "Instalação gerenciada pelo sistema: página da release aberta no navegador.".to_string(),
+        );
+        return;
+    }
+
+    if state
+        .update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let ui_weak = ui_weak.clone();
+    let update_busy = Arc::clone(&state.update_busy);
+    let restart_exe_on_exit = Arc::clone(&state.restart_exe_on_exit);
+    let tag = info.tag.clone();
+    let tag_downloading = tag.clone();
+
+    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+        ui.set_update_applying(true);
+        ui.set_update_status_text(
+            format!("Baixando {tag_downloading} e verificando SHA-256...").into(),
+        );
+    });
+
+    thread::spawn(move || {
+        match updater::download_and_apply_update(&info) {
+            Ok(exe_path) => {
+                if let Ok(mut slot) = restart_exe_on_exit.lock() {
+                    *slot = Some(exe_path);
+                }
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_update_status_text(
+                        format!("Atualizado para {tag}! Reiniciando...").into(),
+                    );
+                    let _ = slint::quit_event_loop();
+                });
+            }
+            Err(err) => {
+                let err_for_status = err.clone();
+                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_update_applying(false);
+                    ui.set_update_status_text(err_for_status.into());
+                });
+                push_error(&ui_weak, err);
+            }
+        }
+        update_busy.store(false, Ordering::SeqCst);
     });
 }
 

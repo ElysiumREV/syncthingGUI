@@ -37,6 +37,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_include_prereleases() -> bool {
+    env!("CARGO_PKG_VERSION").contains('-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub base_url: String,
@@ -49,6 +53,10 @@ pub struct AppSettings {
     pub setup_completed: bool,
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_enabled: bool,
+    #[serde(default = "default_include_prereleases")]
+    pub include_prereleases: bool,
 }
 
 impl Default for AppSettings {
@@ -61,6 +69,8 @@ impl Default for AppSettings {
             close_behavior: CloseBehavior::Ask,
             setup_completed: false,
             notifications_enabled: true,
+            check_updates_enabled: true,
+            include_prereleases: default_include_prereleases(),
         }
     }
 }
@@ -104,6 +114,8 @@ pub fn load_settings() -> (AppSettings, Option<String>, bool) {
                 close_behavior: CloseBehavior::Ask,
                 setup_completed: has_key,
                 notifications_enabled: true,
+                check_updates_enabled: true,
+                include_prereleases: default_include_prereleases(),
             },
             Some(info),
             !has_key,

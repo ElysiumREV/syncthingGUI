@@ -588,6 +588,19 @@ export component AppWindow inherits Window {
     in property <bool> desktop-entry-supported: false;
     in property <bool> desktop-entry-installed: false;
 
+    // App version & self-updater state
+    in property <string> app-version: "";
+    in property <string> app-exe-path: "";
+    in property <bool> update-available: false;
+    in property <bool> update-checking: false;
+    in property <bool> update-applying: false;
+    in property <bool> update-can-self-update: false;
+    in-out property <bool> update-banner-dismissed: false;
+    in property <string> update-version: "";
+    in property <string> update-status-text: "";
+    in-out property <bool> settings-check-updates: true;
+    in-out property <bool> settings-include-prereleases: true;
+
     in-out property <int> active-tab: 0;
     in-out property <string> settings-url: "http://127.0.0.1:8384";
     in-out property <string> settings-api-key: "";
@@ -727,6 +740,12 @@ export component AppWindow inherits Window {
     callback close-behavior-selected(int);
     callback notifications-toggled(bool);
     callback install-desktop-entry-clicked();
+    callback check-updates-clicked();
+    callback apply-update-clicked();
+    callback open-update-release-clicked();
+    callback dismiss-update-banner-clicked();
+    callback check-updates-toggled(bool);
+    callback include-prereleases-toggled(bool);
 
     callback open-wizard-clicked();
     callback wizard-check-env-clicked();
@@ -1002,6 +1021,68 @@ export component AppWindow inherits Window {
                     ActionButton {
                         label: "×";
                         clicked => { root.notice-text = ""; }
+                    }
+                }
+            }
+        }
+
+        // App Update Available Banner
+        if root.update-available && !root.update-banner-dismissed : Rectangle {
+            border-radius: 8px;
+            background: #132b24;
+            border-width: 1px;
+            border-color: #245c4b;
+
+            HorizontalLayout {
+                padding: 10px;
+                spacing: 12px;
+
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    alignment: center;
+
+                    Text {
+                        text: root.update-applying
+                            ? "Atualizando para " + root.update-version + " (baixando e verificando SHA-256)..."
+                            : "Nova versão do Syncthing GUI disponível: " + root.update-version;
+                        color: #8ee8c8;
+                        font-size: 12px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+
+                    if !root.update-can-self-update : Text {
+                        text: "Executável fora da pasta do usuário (ex.: /usr/bin) — atualize pelo gerenciador de pacotes ou instale em ~/.local/bin.";
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+
+                        if root.update-can-self-update : ActionButton {
+                            label: root.update-applying ? "Atualizando..." : "Atualizar agora";
+                            primary: true;
+                            enabled: !root.update-applying;
+                            clicked => { root.apply-update-clicked(); }
+                        }
+
+                        ActionButton {
+                            label: root.update-can-self-update ? "Release" : "Abrir Release";
+                            enabled: !root.update-applying;
+                            clicked => { root.open-update-release-clicked(); }
+                        }
+
+                        if !root.update-applying : ActionButton {
+                            label: "×";
+                            clicked => { root.dismiss-update-banner-clicked(); }
+                        }
                     }
                 }
             }
@@ -1869,16 +1950,113 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
 
-                        if root.desktop-entry-supported : HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
+                        if root.desktop-entry-supported : VerticalLayout {
+                            spacing: 6px;
                             padding-top: 2px;
 
+                            Text {
+                                text: "Instalação por usuário (sem sudo): copia o binário para ~/.local/bin/syncthing-gui e cria o atalho e ícone em ~/.local/share.";
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+
+                                ActionButton {
+                                    label: root.desktop-entry-installed
+                                        ? "Reinstalar em ~/.local/bin e menu"
+                                        : "Instalar em ~/.local/bin e menu (sem sudo)";
+                                    clicked => { root.install-desktop-entry-clicked(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Card 2.6: Atualizações do Syncthing GUI
+                Rectangle {
+                    border-radius: 10px;
+                    background: Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: space-between;
+
+                            Text {
+                                text: "Atualizações do Aplicativo";
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 600;
+                            }
+
+                            Text {
+                                text: "Versão atual: " + root.app-version;
+                                color: Theme.text-muted;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        CheckBox {
+                            text: "Verificar atualizações automaticamente";
+                            checked <=> root.settings-check-updates;
+                            toggled => { root.check-updates-toggled(self.checked); }
+                        }
+
+                        CheckBox {
+                            text: "Incluir pré-releases (alpha/beta)";
+                            checked <=> root.settings-include-prereleases;
+                            toggled => { root.include-prereleases-toggled(self.checked); }
+                        }
+
+                        if root.app-exe-path != "" : Text {
+                            text: root.update-can-self-update
+                                ? "Auto-atualização ativa (sem sudo) em: " + root.app-exe-path
+                                : "Somente notificação (sem escrita em): " + root.app-exe-path;
+                            color: Theme.text-muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+
+                        if root.update-status-text != "" : Text {
+                            text: root.update-status-text;
+                            color: root.update-available ? #8ee8c8 : Theme.text-secondary;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+
                             ActionButton {
-                                label: root.desktop-entry-installed
-                                    ? "Atualizar atalho no menu (.desktop)"
-                                    : "Instalar atalho no menu (.desktop)";
-                                clicked => { root.install-desktop-entry-clicked(); }
+                                label: root.update-checking ? "Verificando..." : "Verificar atualizações";
+                                enabled: !root.update-checking && !root.update-applying;
+                                clicked => { root.check-updates-clicked(); }
+                            }
+
+                            if root.update-available && root.update-can-self-update : ActionButton {
+                                label: root.update-applying
+                                    ? "Atualizando..."
+                                    : "Atualizar para " + root.update-version;
+                                primary: true;
+                                enabled: !root.update-applying;
+                                clicked => { root.apply-update-clicked(); }
+                            }
+
+                            if root.update-available : ActionButton {
+                                label: "Abrir no GitHub";
+                                enabled: !root.update-applying;
+                                clicked => { root.open-update-release-clicked(); }
                             }
                         }
                     }

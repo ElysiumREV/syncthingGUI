@@ -8,6 +8,7 @@ mod qr;
 mod service;
 mod syncthing;
 mod tray;
+mod updater;
 mod worker;
 
 use config::{
@@ -17,7 +18,7 @@ use config::{
 use slint::{CloseRequestResponse, ComponentHandle, Model};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use syncthing::SyncthingOptions;
 use tray::{TrayAction, TrayController};
 use worker::{spawn_worker, WorkerCommand};
@@ -25,30 +26,81 @@ use worker::{spawn_worker, WorkerCommand};
 slint::include_modules!();
 
 fn main() -> Result<(), slint::PlatformError> {
-    let start_minimized = std::env::args().any(|a| a == "--minimized" || a == "-m");
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("syncthing-gui {}", updater::CURRENT_VERSION);
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "syncthing-gui {}\n\n\
+             Uso: syncthing-gui [OPÇÕES]\n\n\
+             Opções:\n  \
+               -m, --minimized   Inicia minimizado na bandeja do sistema\n  \
+               --install         Instala no espaço do usuário (~/.local/bin, sem sudo)\n  \
+               --uninstall       Remove a instalação do usuário (~/.local/bin e atalho)\n  \
+               -V, --version     Exibe a versão atual\n  \
+               -h, --help        Exibe esta ajuda",
+            updater::CURRENT_VERSION
+        );
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--install") {
+        match notify::install_linux_desktop_entry() {
+            Ok(msg) => {
+                println!("{msg}");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Erro: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        match notify::uninstall_linux_user_app() {
+            Ok(msg) => {
+                println!("{msg}");
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Erro: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    updater::cleanup_old_binary();
+
+    let start_minimized = args.iter().any(|a| a == "--minimized" || a == "-m");
+    let is_restarting = args.iter().any(|a| a == "--restarting");
 
     let window_visible = Arc::new(AtomicBool::new(false));
     let wake_ui_slot: Arc<OnceLock<slint::Weak<AppWindow>>> = Arc::new(OnceLock::new());
     let worker_tx_slot: Arc<OnceLock<std::sync::mpsc::Sender<WorkerCommand>>> =
         Arc::new(OnceLock::new());
 
-    let _instance_guard = match instance::acquire_or_wake({
-        let wake_ui_slot = Arc::clone(&wake_ui_slot);
-        let window_visible = Arc::clone(&window_visible);
-        let worker_tx_slot = Arc::clone(&worker_tx_slot);
-        Arc::new(move || {
-            if let Some(ui_weak) = wake_ui_slot.get() {
-                let wv = Arc::clone(&window_visible);
-                let _ = ui_weak.upgrade_in_event_loop(move |ui| {
-                    let _ = ui.show();
-                    wv.store(true, Ordering::SeqCst);
-                });
-            }
-            if let Some(tx) = worker_tx_slot.get() {
-                let _ = tx.send(WorkerCommand::RefreshNow);
-            }
-        })
-    }) {
+    let instance_guard = match instance::acquire_or_wake(
+        {
+            let wake_ui_slot = Arc::clone(&wake_ui_slot);
+            let window_visible = Arc::clone(&window_visible);
+            let worker_tx_slot = Arc::clone(&worker_tx_slot);
+            Arc::new(move || {
+                if let Some(ui_weak) = wake_ui_slot.get() {
+                    let wv = Arc::clone(&window_visible);
+                    let _ = ui_weak.upgrade_in_event_loop(move |ui| {
+                        let _ = ui.show();
+                        wv.store(true, Ordering::SeqCst);
+                    });
+                }
+                if let Some(tx) = worker_tx_slot.get() {
+                    let _ = tx.send(WorkerCommand::RefreshNow);
+                }
+            })
+        },
+        is_restarting,
+    ) {
         instance::InstanceAcquisition::Primary(guard) => guard,
         instance::InstanceAcquisition::AlreadyRunning => return Ok(()),
     };
@@ -59,6 +111,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let _ = slint::set_xdg_app_id("syncthing-gui");
     let _ = wake_ui_slot.set(ui.as_weak());
     let (initial_settings, initial_notice, should_show_wizard) = load_settings();
+    let (can_self_update, current_exe_path) = updater::current_exe_info();
 
     ui.set_settings_url(initial_settings.base_url.clone().into());
     ui.set_settings_api_key(initial_settings.api_key.clone().into());
@@ -66,6 +119,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_settings_ignore_tls(initial_settings.ignore_tls_errors);
     ui.set_settings_close_behavior(initial_settings.close_behavior.to_index());
     ui.set_settings_notifications(initial_settings.notifications_enabled);
+    ui.set_settings_check_updates(initial_settings.check_updates_enabled);
+    ui.set_settings_include_prereleases(initial_settings.include_prereleases);
+    ui.set_app_version(format!("v{}", updater::CURRENT_VERSION).into());
+    ui.set_app_exe_path(current_exe_path.to_string_lossy().to_string().into());
+    ui.set_update_can_self_update(can_self_update);
     ui.set_desktop_entry_supported(notify::desktop_entry_supported());
     ui.set_desktop_entry_installed(notify::desktop_entry_installed());
     ui.set_new_folder_path(default_sync_folder_path().into());
@@ -150,12 +208,15 @@ fn main() -> Result<(), slint::PlatformError> {
     let tray_active = tray.is_active();
     ui.set_tray_available(tray_active);
 
+    let restart_exe_on_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+
     let (tx, worker_handle) = spawn_worker(
         ui.as_weak(),
         initial_settings,
         initial_notice,
         Arc::clone(&tray),
         Arc::clone(&window_visible),
+        Arc::clone(&restart_exe_on_exit),
     );
     let _ = worker_tx_slot.set(tx.clone());
 
@@ -674,6 +735,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     close_behavior: CloseBehavior::from_index(ui.get_settings_close_behavior()),
                     setup_completed: true,
                     notifications_enabled: ui.get_settings_notifications(),
+                    check_updates_enabled: ui.get_settings_check_updates(),
+                    include_prereleases: ui.get_settings_include_prereleases(),
                 };
                 let _ = tx.send(WorkerCommand::UpdateSettings(new_settings));
             }
@@ -728,6 +791,50 @@ fn main() -> Result<(), slint::PlatformError> {
         let tx = tx.clone();
         ui.on_install_desktop_entry_clicked(move || {
             let _ = tx.send(WorkerCommand::InstallDesktopEntry);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_check_updates_clicked(move || {
+            let _ = tx.send(WorkerCommand::CheckUpdates { manual: true });
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_apply_update_clicked(move || {
+            let _ = tx.send(WorkerCommand::ApplyUpdate);
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_open_update_release_clicked(move || {
+            let _ = tx.send(WorkerCommand::OpenUpdateReleasePage);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_update_banner_clicked(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_update_banner_dismissed(true);
+            }
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_check_updates_toggled(move |enabled| {
+            let _ = tx.send(WorkerCommand::SetCheckUpdatesEnabled(enabled));
+        });
+    }
+
+    {
+        let tx = tx.clone();
+        ui.on_include_prereleases_toggled(move |enabled| {
+            let _ = tx.send(WorkerCommand::SetIncludePrereleases(enabled));
         });
     }
 
@@ -917,5 +1024,15 @@ fn main() -> Result<(), slint::PlatformError> {
     tray.shutdown();
     let _ = tx.send(WorkerCommand::Shutdown);
     let _ = worker_handle.join();
+    drop(instance_guard);
+
+    if let Ok(mut slot) = restart_exe_on_exit.lock() {
+        if let Some(exe_path) = slot.take() {
+            let _ = std::process::Command::new(&exe_path)
+                .arg("--restarting")
+                .spawn();
+        }
+    }
+
     result
 }

@@ -1,6 +1,6 @@
 # Maintainer: ElysiumREV
 pkgname=syncthing-gui
-pkgver=0.1.0.alpha.2
+pkgver=0.1.0
 pkgrel=1
 pkgdesc="Interface gráfica leve em Rust e Slint para o Syncthing"
 arch=('x86_64')
